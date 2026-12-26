@@ -392,6 +392,39 @@ def apply_baopemp_patches(kdir):
         f.write(cf_txt)
     print("Restored MT6737T 1.443 GHz CPU_LEVEL_3 OPP table in mt_cpufreq.c")
 
+    # 7. Skip Linux 6.13+ SELinux netlink message type xperm rules (AVTAB_XPERMS_NLMSG = 0x03)
+    #    required to load Android 17 SELinux policy without tripping avtab_android_m_compat
+    replace_exact(
+        os.path.join(kdir, "security/selinux/ss/avtab.h"),
+        "#define AVTAB_XPERMS_IOCTLFUNCTION\t0x01\n#define AVTAB_XPERMS_IOCTLDRIVER\t0x02\n",
+        "#define AVTAB_XPERMS_IOCTLFUNCTION\t0x01\n#define AVTAB_XPERMS_IOCTLDRIVER\t0x02\n#define AVTAB_XPERMS_NLMSG\t\t0x03\n",
+        "selinux_avtab_h_nlmsg",
+    )
+    replace_exact(
+        os.path.join(kdir, "security/selinux/ss/avtab.c"),
+        "\t\tif (avtab_android_m_compat ||\n"
+        "\t\t\t    ((xperms.specified != AVTAB_XPERMS_IOCTLFUNCTION) &&\n",
+        "\t\tif (!avtab_android_m_compat &&\n"
+        "\t\t    xperms.specified == AVTAB_XPERMS_NLMSG) {\n"
+        "\t\t\trc = next_entry(&xperms.driver, fp, sizeof(u8));\n"
+        "\t\t\tif (rc) {\n"
+        "\t\t\t\tprintk(KERN_ERR \"SELinux: avtab: truncated entry\\n\");\n"
+        "\t\t\t\treturn rc;\n"
+        "\t\t\t}\n"
+        "\t\t\trc = next_entry(buf32, fp,\n"
+        "\t\t\t\t\tsizeof(u32)*ARRAY_SIZE(xperms.perms.p));\n"
+        "\t\t\tif (rc) {\n"
+        "\t\t\t\tprintk(KERN_ERR \"SELinux: avtab: truncated entry\\n\");\n"
+        "\t\t\t\treturn rc;\n"
+        "\t\t\t}\n"
+        "\t\t\treturn 0;\n"
+        "\t\t}\n"
+        "\t\tif (avtab_android_m_compat ||\n"
+        "\t\t\t    ((xperms.specified != AVTAB_XPERMS_IOCTLFUNCTION) &&\n",
+        "selinux_avtab_c_nlmsg",
+    )
+    print("Patched security/selinux/ss/avtab.{h,c} to skip AVTAB_XPERMS_NLMSG (0x03)")
+
     # Keep version string clean without trailing '+'
     with open(os.path.join(kdir, ".scmversion"), "w", encoding="utf-8") as f:
         f.write("")
