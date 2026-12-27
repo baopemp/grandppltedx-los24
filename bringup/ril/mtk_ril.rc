@@ -1,0 +1,22 @@
+on init
+    symlink /dev/block/mmcblk0p2 /dev/nvram
+    symlink /dev/block/mmcblk0p19 /dev/pro_info
+
+on post-fs-data
+    mkdir /data/ccci_cfg 0770 system radio
+    chown radio radio /sys/kernel/ccci/boot
+
+on boot
+    chown radio radio /dev/ccci_monitor /dev/ccci_fs /dev/ccci_rpc /dev/ccci_aud /dev/ccci_ioctl0 /dev/ccci_ioctl1 /dev/ccci_ioctl2 /dev/ccci_ioctl3 /dev/ccci_ioctl4 /dev/ccci_ipc_1220_0 /dev/ccci_ipc_2 /dev/ccci_ipc_4 /dev/ccci_ipc_5 /dev/ccci_umts_ipc0 /dev/ccci_umts_ipc1 /dev/ttyC0 /dev/ttyC1 /dev/ttyC2 /dev/ttyC3 /dev/ttyC4
+    chmod 0666 /dev/ccci_monitor /dev/ccci_fs /dev/ccci_rpc /dev/ccci_aud /dev/ccci_ioctl0 /dev/ccci_ioctl1 /dev/ccci_ioctl2 /dev/ccci_ioctl3 /dev/ccci_ioctl4 /dev/ccci_ipc_1220_0 /dev/ccci_ipc_2 /dev/ccci_ipc_4 /dev/ccci_ipc_5 /dev/ccci_umts_ipc0 /dev/ccci_umts_ipc1 /dev/ttyC0 /dev/ttyC1 /dev/ttyC2 /dev/ttyC3 /dev/ttyC4
+    chmod 0666 /dev/umts_boot0 /dev/umts_ipc0 /dev/umts_ipc1 /dev/umts_router /dev/umts_csd
+
+service ccci_fsd /vendor/bin/ccci_fsd 0
+    class core
+    user root
+    group radio system
+
+service ccci_mdinit /vendor/bin/ccci_mdinit 0
+    class core
+    user root
+    group radio system

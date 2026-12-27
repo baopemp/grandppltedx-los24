@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.o
+*.so
+*.apk
+*.img
+*.img.gz
+*.zip
+*.raw
+*.png
+*.jpg
+*.log

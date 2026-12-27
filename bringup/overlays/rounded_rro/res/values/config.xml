@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <bool name="config_supportsRoundedCornersOnWindows">true</bool>
+    <dimen name="config_dialogCornerRadius">28dp</dimen>
+    <dimen name="config_buttonCornerRadius">20dp</dimen>
+    <dimen name="config_progressBarCornerRadius">8dp</dimen>
+</resources>
