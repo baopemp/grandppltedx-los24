@@ -425,23 +425,6 @@ def apply_baopemp_patches(kdir):
     )
     print("Patched security/selinux/ss/avtab.{h,c} to skip AVTAB_XPERMS_NLMSG (0x03)")
 
-    # 8. Reset USB composite next_string_id on FunctionFS rebind so Android 17 adbd never hits -ENODEV (254)
-    replace_exact(
-        os.path.join(kdir, "drivers/usb/gadget/android.c"),
-        "\tmutex_lock(&dev->mutex);\n\n\tret = functionfs_bind(ffs, dev->cdev);\n",
-        "\tmutex_lock(&dev->mutex);\n\n"
-        "#ifdef CONFIG_USB_ANDROID_SAMSUNG_COMPOSITE\n"
-        "\tif (dev->cdev && dev->cdev->next_string_id > 200)\n"
-        "\t\tdev->cdev->next_string_id = composite_string_index;\n"
-        "#else\n"
-        "\tif (dev->cdev && dev->cdev->next_string_id > 200)\n"
-        "\t\tdev->cdev->next_string_id = 0x10;\n"
-        "#endif\n"
-        "\tret = functionfs_bind(ffs, dev->cdev);\n",
-        "usb_ffs_reset_next_string_id",
-    )
-    print("Patched drivers/usb/gadget/android.c to reset next_string_id on FunctionFS bind")
-
     # Keep version string clean without trailing '+'
     with open(os.path.join(kdir, ".scmversion"), "w", encoding="utf-8") as f:
         f.write("")
