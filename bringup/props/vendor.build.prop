@@ -3,10 +3,10 @@
 # These properties identify this partition image.
 ####################################
 ro.product.vendor.brand=samsung
-ro.product.vendor.device=SM-G532G
+#variant_dyn# ro.product.vendor.device=SM-G532G
 ro.product.vendor.manufacturer=samsung
-ro.product.vendor.model=SM-G532G
-ro.product.vendor.name=SM-G532G
+#variant_dyn# ro.product.vendor.model=SM-G532G
+#variant_dyn# ro.product.vendor.name=SM-G532G
 ro.vendor.product.cpu.abilist=armeabi-v7a,armeabi
 ro.vendor.product.cpu.abilist32=armeabi-v7a,armeabi
 ro.vendor.product.cpu.abilist64=

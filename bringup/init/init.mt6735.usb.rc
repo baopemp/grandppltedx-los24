@@ -2,7 +2,7 @@ on early-init
     write /sys/class/android_usb/android0/enable 0
     write /sys/class/android_usb/android0/iManufacturer SAMSUNG
     write /sys/class/android_usb/android0/iProduct SAMSUNG_Android
-    write /sys/class/android_usb/android0/iSerial 4200dfc4b89cb3d1
+    write /sys/class/android_usb/android0/iSerial ${ro.serialno}
     write /sys/class/android_usb/android0/bDeviceClass 0
     write /sys/class/android_usb/android0/bDeviceSubClass 0
     write /sys/class/android_usb/android0/bDeviceProtocol 0

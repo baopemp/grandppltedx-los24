@@ -4,11 +4,13 @@
 #include <linux/fb.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 #include <android/log.h>
@@ -131,7 +133,7 @@ typedef struct hwc_composer_device_1 {
     int (*setPowerMode)(struct hwc_composer_device_1 *dev, int disp, int mode);
 } hwc_composer_device_1_t;
 
-#define NUM_COMP_BANDS 2
+#define NUM_COMP_BANDS 3
 #define MAX_JOB_LAYERS 16
 
 typedef struct comp_layer_job {
@@ -196,6 +198,10 @@ struct fb_hwc_ctx {
     int job_num_layers;
     int job_need_clear;
     int job_copy_to_fb;
+    int job_is_fb_copy;
+    const uint8_t *job_fb_src;
+    uint32_t job_fb_src_stride;
+    int job_fb_swap_rb;
     uint8_t *job_comp;
     uint8_t *job_dst;
     uint32_t job_stride;
@@ -272,7 +278,10 @@ static int wait_close_fence(int fd) {
     p.fd = fd;
     p.events = POLLIN;
     p.revents = 0;
-    int prc = poll(&p, 1, 1000);
+    int prc;
+    do {
+        prc = poll(&p, 1, 1000);
+    } while (prc < 0 && errno == EINTR);
     close(fd);
     return prc;
 }
@@ -750,6 +759,14 @@ static void execute_band(fb_hwc_ctx_t *ctx, int band_id) {
     int y1 = (h * (band_id + 1)) / NUM_COMP_BANDS;
     if (y1 <= y0) return;
 
+    if (ctx->job_is_fb_copy) {
+        blit_layer_band(ctx->job_dst, stride, w, h, y0, y1,
+                        ctx->job_fb_src, ctx->job_fb_src_stride,
+                        ctx->job_fb_swap_rb ? 5 : 1,
+                        0, 0, w, h, 0, 0, w, h, HWC_BLENDING_NONE, 255, 1);
+        return;
+    }
+
     /* Per-band direct-to-fb fast path: if only 1 opaque unscaled layer touches [y0, y1), skip shadow_buf! */
     int touch_cnt = 0;
     int touch_idx = -1;
@@ -811,6 +828,12 @@ static void execute_band(fb_hwc_ctx_t *ctx, int band_id) {
 static void *band_worker_loop(void *arg) {
     band_worker_t *bw = (band_worker_t *)arg;
     fb_hwc_ctx_t *ctx = bw->ctx;
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = 1;
+    if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0) {
+        setpriority(PRIO_PROCESS, 0, -20);
+    }
     uint32_t my_gen = 0;
     pthread_mutex_lock(&ctx->job_lock);
     while (!ctx->stop_thread) {
@@ -1011,6 +1034,7 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t numDisplays, hwc_display
 
         if (job_cnt > 0) {
             int64_t tb = mono_ns();
+            ctx->job_is_fb_copy = 0;
             ctx->job_num_layers = job_cnt;
             ctx->job_need_clear = need_clear;
             ctx->job_copy_to_fb = (comp != dst_base);
@@ -1057,13 +1081,33 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t numDisplays, hwc_display
         if (ctx->gralloc->lock(ctx->gralloc, fb_target->handle, 0x3, 0, 0, w, h, &vaddr) == 0 && vaddr) {
             if (ctx->gralloc_sync) {
                 ctx->gralloc_sync(fb_target->handle);
-            }
-            if (ctx->ion_fd >= 0 && ctx->ion_flush_all) {
+            } else if (ctx->ion_fd >= 0 && ctx->ion_flush_all) {
                 ctx->ion_flush_all(ctx->ion_fd);
             }
             uint32_t src_stride = get_handle_stride(fb_target->handle, w);
-            blit_layer_band(dst_base, dst_stride, w, h, 0, h, (const uint8_t *)vaddr, src_stride, ctx->swap_rb ? 5 : 1,
-                            0, 0, w, h, 0, 0, w, h, HWC_BLENDING_NONE, 255, 1);
+            ctx->job_is_fb_copy = 1;
+            ctx->job_fb_src = (const uint8_t *)vaddr;
+            ctx->job_fb_src_stride = src_stride;
+            ctx->job_fb_swap_rb = ctx->swap_rb;
+            ctx->job_dst = dst_base;
+            ctx->job_stride = dst_stride;
+            ctx->job_w = w;
+            ctx->job_h = h;
+
+            pthread_mutex_lock(&ctx->job_lock);
+            ctx->job_done_cnt = 0;
+            ctx->job_gen++;
+            pthread_cond_broadcast(&ctx->job_start_cond);
+            pthread_mutex_unlock(&ctx->job_lock);
+
+            execute_band(ctx, 0);
+
+            pthread_mutex_lock(&ctx->job_lock);
+            while (ctx->job_done_cnt < (NUM_COMP_BANDS - 1) && !ctx->stop_thread) {
+                pthread_cond_wait(&ctx->job_done_cond, &ctx->job_lock);
+            }
+            pthread_mutex_unlock(&ctx->job_lock);
+
             ctx->gralloc->unlock(ctx->gralloc, fb_target->handle);
             did_draw = 1;
         }
@@ -1071,6 +1115,9 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t numDisplays, hwc_display
 
     if (did_draw) {
         __sync_synchronize();
+#if defined(__arm__)
+        __asm__ __volatile__("dsb sy" ::: "memory");
+#endif
         ctx->vinfo.yoffset = (uint32_t)(next_buf * h);
         ctx->vinfo.activate = FB_ACTIVATE_VBL;
         int pan_rc = ioctl(ctx->fb_fd, FBIOPAN_DISPLAY, &ctx->vinfo);
