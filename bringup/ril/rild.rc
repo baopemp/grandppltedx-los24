@@ -8,6 +8,7 @@ service vendor.ril-daemon2 /vendor/bin/hw/rild -c 2 -l /vendor/lib/libsec-ril-ds
     class main
     user root
     group radio cache inet misc audio log readproc wakelock system
+    setenv LD_LIBRARY_PATH /vendor/lib/rild2:/vendor/lib:/system/lib
     setenv LD_PRELOAD /vendor/lib/libmtk_ril_shim.so
     disabled
 

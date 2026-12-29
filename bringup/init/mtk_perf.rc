@@ -1,6 +1,8 @@
 on property:sys.boot_completed=1
+    chown system system /proc/gpufreq/gpufreq_opp_freq
+    chmod 0664 /proc/gpufreq/gpufreq_opp_freq
     write /proc/gpufreq/gpufreq_opp_freq 598000
-    write /sys/devices/system/cpu/cpufreq/interactive/hispeed_freq 1443000
+    write /sys/devices/system/cpu/cpufreq/interactive/hispeed_freq 1300000
     write /sys/devices/system/cpu/cpufreq/interactive/go_hispeed_load 75
     write /sys/devices/system/cpu/cpufreq/interactive/above_hispeed_delay 10000
     write /sys/devices/system/cpu/cpufreq/interactive/min_sample_time 40000

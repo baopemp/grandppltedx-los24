@@ -1,0 +1,153 @@
+####################################
+# from generate-common-build-props
+# These properties identify this partition image.
+####################################
+ro.product.vendor.brand=samsung
+ro.product.vendor.device=SM-G532G
+ro.product.vendor.manufacturer=samsung
+ro.product.vendor.model=SM-G532G
+ro.product.vendor.name=SM-G532G
+ro.vendor.product.cpu.abilist=armeabi-v7a,armeabi
+ro.vendor.product.cpu.abilist32=armeabi-v7a,armeabi
+ro.vendor.product.cpu.abilist64=
+ro.vendor.build.date=Wed Dec 23 23:54:45 CET 2026
+ro.vendor.build.date.utc=1798066485
+ro.vendor.build.fingerprint=samsung/grandppltedx/grandppltedx:6.0.1/MMB29T/G532GDXU1AQA3:user/release-keys
+ro.vendor.build.id=CP2A.260605.016
+ro.vendor.build.uuid=tcHI3F49vmnuPCRdvL1TQ4ikMX8TunuUkYw7FxYKLIU
+ro.vendor.build.tags=test-keys
+ro.vendor.build.type=userdebug
+ro.vendor.build.version.incremental=1798066485
+ro.vendor.build.version.release=17
+ro.vendor.build.version.release_or_codename=17
+ro.vendor.build.version.sdk=37
+ro.vendor.build.version.sdk_full=37.0
+####################################
+# from device/samsung/galaxys2-common/vendor.prop
+####################################
+# Audio
+ro.config.media_vol_steps=25
+ro.config.vc_call_vol_steps=5
+# Bluetooth
+bluetooth.device.class_of_device=90,2,12
+bluetooth.profile.a2dp.source.enabled=true
+bluetooth.profile.asha.central.enabled=true
+bluetooth.profile.avrcp.target.enabled=true
+bluetooth.profile.bas.client.enabled=true
+bluetooth.profile.gatt.enabled=true
+bluetooth.profile.hfp.ag.enabled=true
+bluetooth.profile.hid.device.enabled=true
+bluetooth.profile.hid.host.enabled=true
+bluetooth.profile.map.server.enabled=true
+bluetooth.profile.opp.enabled=true
+bluetooth.profile.pan.nap.enabled=true
+bluetooth.profile.pan.panu.enabled=true
+bluetooth.profile.pbap.server.enabled=true
+bluetooth.profile.sap.server.enabled=true
+# GPS
+persist.backup.ntpServer=0.pool.ntp.org
+# Graphics
+debug.renderengine.backend=gles
+debug.sf.enable_gl_backpressure=0
+ro.hardware.egl=mali
+# Media
+debug.stagefright.omx_default_rank=0
+debug.stagefright.omx_default_rank.sw-audio=1
+# OEM Unlock reporting
+ro.oem_unlock_supported=1
+# API
+# ro.product.first_api_level comes from PRODUCT_SHIPPING_API_LEVEL (common.mk)
+# Give this slow hardware more time before Android reports an ANR
+ro.hw_timeout_multiplier=2
+####################################
+# from android-info.prop
+####################################
+# ro.build.expect.bootloader disabled
+####################################
+# from variable ADDITIONAL_VENDOR_PROPERTIES
+####################################
+ro.bionic.arch=arm
+ro.bionic.cpu_variant=cortex-a9
+ro.bionic.2nd_arch=
+ro.bionic.2nd_cpu_variant=
+dalvik.vm.isa.arm.variant=cortex-a9
+dalvik.vm.isa.arm.features=default
+ro.product.first_api_level=19
+ro.board.api_level=202604
+ro.board.api_frozen=true
+ro.vendor.build.security_patch=
+ro.product.board=smdk4210
+ro.board.platform=exynos4
+ro.hwui.use_vulkan=
+ro.build.ab_update=false
+ro.product.build.16k_page.enabled=false
+####################################
+# from variable PRODUCT_VENDOR_PROPERTIES
+####################################
+keyguard.no_require_sim=true
+ro.com.android.dataroaming=true
+ro.config.ringtone=Ring_Synth_04.ogg
+# Removed by post_process_props.py because overridden by ro.config.notification_sound?=OnTheHunt.ogg
+#ro.config.notification_sound?=pixiedust.ogg
+persist.sys.dalvik.vm.lib.2=libart.so
+tombstoned.max_tombstone_count=50
+ro.logd.size.stats=64K
+log.tag.stats_log=I
+ro.carrier=unknown
+ro.config.notification_sound=OnTheHunt.ogg
+ro.config.alarm_alert=Alarm_Classic.ogg
+ro.recovery.usb.vid=18D1
+ro.recovery.usb.adb.pid=D001
+ro.recovery.usb.fastboot.pid=4EE0
+ro.zygote=zygote32
+ro.config.low_ram=true
+dalvik.vm.heapstartsize=8m
+dalvik.vm.heapgrowthlimit=96m
+dalvik.vm.heapsize=256m
+dalvik.vm.heaptargetutilization=0.75
+dalvik.vm.heapminfree=512k
+dalvik.vm.heapmaxfree=8m
+####################################
+# from variable PRODUCT_DEFAULT_PROPERTY_OVERRIDES
+####################################
+####################################
+# from variable PRODUCT_PROPERTY_OVERRIDES
+####################################
+wifi.interface=wlan0
+wifi.supplicant_scan_interval=30
+net.tethering.noprovisioning=true
+ro.config.small_battery=true
+ro.charger.enable_suspend=true
+ro.adb.nonblocking_ffs=true
+media.settings.xml=/vendor/etc/media_profiles.xml
+media.stagefright.legacyencoder=true
+media.stagefright.less-secure=true
+debug.stagefright.omx_default_rank.sw-audio=1
+debug.stagefright.omx_default_rank=0
+vendor.mediacodec.binder.size=4
+media.stagefright.thumbnail.prefer_hw_codecs=true
+ro.camera.enableLazyHal=true
+persist.media.treble_omx=false
+ro.opengles.version=131072
+ro.zygote.disable_gl_preload=true
+ro.bq.gpu_to_cpu_unsupported=1
+debug.hwui.render_dirty_regions=false
+#ro.telephony.ril_class=SamsungExynos4RIL
+mobiledata.interfaces=pdp0,gprs,ppp0,rmnet0,rmnet1
+ro.telephony.call_ring.multiple=false
+ro.telephony.call_ring.delay=3000
+ro.config.max_starting_bg=1
+ro.vendor.qti.am.reschedule_service=true
+ro.vendor.qti.sys.fw.use_trim_settings=true
+ro.vendor.qti.sys.fw.trim_empty_percent=50
+ro.vendor.qti.sys.fw.trim_cache_percent=100
+ro.vendor.qti.sys.fw.empty_app_percent=25
+dalvik.vm.foreground-heap-growth-multiplier=2.0
+config.disable_atlas=true
+ro.sf.lcd_density=240
+# end of file
+
+ro.adb.secure=0
+persist.sys.usb.config=adb
+ro.hardware.gralloc=mt6735
+ro.kernel.ebpf.supported=false

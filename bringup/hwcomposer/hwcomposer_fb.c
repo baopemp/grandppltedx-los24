@@ -131,7 +131,32 @@ typedef struct hwc_composer_device_1 {
     int (*setPowerMode)(struct hwc_composer_device_1 *dev, int disp, int mode);
 } hwc_composer_device_1_t;
 
-typedef struct fb_hwc_ctx {
+#define NUM_COMP_BANDS 2
+#define MAX_JOB_LAYERS 16
+
+typedef struct comp_layer_job {
+    const uint8_t *lv;
+    uint32_t ls;
+    int fmt;
+    int sx, sy, sw, sh;
+    int dl, dt, dw, dh;
+    int32_t blending;
+    uint8_t plane_alpha;
+    uint8_t is_solid;
+    uint8_t is_bottom;
+    uint8_t use_wp_cache;
+    uint32_t bg_color;
+} comp_layer_job_t;
+
+typedef struct fb_hwc_ctx fb_hwc_ctx_t;
+
+typedef struct band_worker {
+    fb_hwc_ctx_t *ctx;
+    int band_id;
+    pthread_t thread;
+} band_worker_t;
+
+struct fb_hwc_ctx {
     hwc_composer_device_1_t dev;
     int fb_fd;
     struct fb_var_screeninfo vinfo;
@@ -143,6 +168,8 @@ typedef struct fb_hwc_ctx {
     uint8_t *wp_cache;
     size_t wp_cache_size;
     buffer_handle_t wp_handle;
+    int wp_fd;
+    uint32_t wp_hash;
     int wp_sx, wp_sy, wp_sw, wp_sh, wp_dw, wp_dh;
     int cur_buf;
     int num_bufs;
@@ -153,16 +180,66 @@ typedef struct fb_hwc_ctx {
     const gralloc_module_t *gralloc;
     const hwc_procs_t *procs;
     pthread_t vsync_thread;
+    pthread_t pan_thread;
+    pthread_mutex_t pan_lock;
+    pthread_cond_t pan_cond;
+    int pan_pending;
+    int pan_next_buf;
+    int pan_display_buf;
+    int pan_inflight_buf;
+    band_worker_t workers[NUM_COMP_BANDS - 1];
+    pthread_mutex_t job_lock;
+    pthread_cond_t job_start_cond;
+    pthread_cond_t job_done_cond;
+    uint32_t job_gen;
+    int job_done_cnt;
+    int job_num_layers;
+    int job_need_clear;
+    int job_copy_to_fb;
+    uint8_t *job_comp;
+    uint8_t *job_dst;
+    uint32_t job_stride;
+    int job_w, job_h;
+    comp_layer_job_t job_layers[MAX_JOB_LAYERS];
     volatile int vsync_enabled;
     volatile int stop_thread;
     volatile int64_t last_pan_ns;
     int64_t period_ns;
-} fb_hwc_ctx_t;
+};
 
 static inline int64_t mono_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void *pan_loop(void *arg) {
+    fb_hwc_ctx_t *ctx = (fb_hwc_ctx_t *)arg;
+    pthread_mutex_lock(&ctx->pan_lock);
+    while (!ctx->stop_thread) {
+        while (!ctx->pan_pending && !ctx->stop_thread) {
+            pthread_cond_wait(&ctx->pan_cond, &ctx->pan_lock);
+        }
+        if (ctx->stop_thread) break;
+        int buf = ctx->pan_next_buf;
+        ctx->pan_pending = 0;
+        ctx->pan_inflight_buf = buf;
+        pthread_mutex_unlock(&ctx->pan_lock);
+
+        struct fb_var_screeninfo vi = ctx->vinfo;
+        vi.yoffset = (uint32_t)(buf * (int)ctx->vinfo.yres);
+        vi.activate = FB_ACTIVATE_VBL;
+        if (ioctl(ctx->fb_fd, FBIOPAN_DISPLAY, &vi) == 0) {
+            ctx->last_pan_ns = mono_ns();
+        }
+
+        pthread_mutex_lock(&ctx->pan_lock);
+        ctx->pan_display_buf = buf;
+        ctx->pan_inflight_buf = -1;
+        pthread_cond_broadcast(&ctx->pan_cond);
+    }
+    pthread_mutex_unlock(&ctx->pan_lock);
+    return NULL;
 }
 
 static void *vsync_loop(void *arg) {
@@ -245,29 +322,141 @@ static inline uint32_t fast_div255(uint32_t x) {
     return (t + (t >> 8)) >> 8;
 }
 
-static void blit_layer(uint8_t *dst_base, uint32_t dst_stride, int screen_w, int screen_h,
-                       const uint8_t *src_base, uint32_t src_stride, int src_fmt,
-                       int sx, int sy, int sw, int sh, int dl, int dt, int dw, int dh,
-                       int32_t blending, uint8_t plane_alpha, int is_bottom_over_black) {
+static void neon_blend_row(uint32_t *dpx, const uint32_t *spx, int dw,
+                           int32_t blending, int src_fmt, uint8_t plane_alpha) {
+    int x = 0;
+    int src_opaque_alpha = (blending == HWC_BLENDING_NONE || src_fmt == 2);
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    uint8x8_t v255 = vdup_n_u8(255);
+    uint16x8_t v128 = vdupq_n_u16(128);
+    if (plane_alpha == 255 && blending == HWC_BLENDING_PREMULT && !src_opaque_alpha) {
+        for (; x + 7 < dw; x += 8) {
+            uint8x8x4_t src = vld4_u8((const uint8_t *)(spx + x));
+            uint64_t a64 = vget_lane_u64(vreinterpret_u64_u8(src.val[3]), 0);
+            if (a64 == 0ULL) continue;
+            if (a64 == ~0ULL) {
+                memcpy(dpx + x, spx + x, 32u);
+                continue;
+            }
+            uint8x8_t inv = vmvn_u8(src.val[3]);
+            uint8x8x4_t dst = vld4_u8((const uint8_t *)(dpx + x));
+            uint16x8_t tr = vaddq_u16(vmull_u8(dst.val[0], inv), v128);
+            uint16x8_t tg = vaddq_u16(vmull_u8(dst.val[1], inv), v128);
+            uint16x8_t tb = vaddq_u16(vmull_u8(dst.val[2], inv), v128);
+            tr = vaddq_u16(tr, vshrq_n_u16(tr, 8));
+            tg = vaddq_u16(tg, vshrq_n_u16(tg, 8));
+            tb = vaddq_u16(tb, vshrq_n_u16(tb, 8));
+            uint8x8x4_t out;
+            out.val[0] = vqadd_u8(src.val[0], vshrn_n_u16(tr, 8));
+            out.val[1] = vqadd_u8(src.val[1], vshrn_n_u16(tg, 8));
+            out.val[2] = vqadd_u8(src.val[2], vshrn_n_u16(tb, 8));
+            out.val[3] = v255;
+            vst4_u8((uint8_t *)(dpx + x), out);
+        }
+    } else if (plane_alpha < 255 && src_opaque_alpha) {
+        uint8x8_t vpa = vdup_n_u8(plane_alpha);
+        uint8x8_t vinv = vdup_n_u8((uint8_t)(255u - plane_alpha));
+        for (; x + 7 < dw; x += 8) {
+            uint8x8x4_t src = vld4_u8((const uint8_t *)(spx + x));
+            uint8x8x4_t dst = vld4_u8((const uint8_t *)(dpx + x));
+            uint16x8_t tr = vaddq_u16(vmlal_u8(vmull_u8(src.val[0], vpa), dst.val[0], vinv), v128);
+            uint16x8_t tg = vaddq_u16(vmlal_u8(vmull_u8(src.val[1], vpa), dst.val[1], vinv), v128);
+            uint16x8_t tb = vaddq_u16(vmlal_u8(vmull_u8(src.val[2], vpa), dst.val[2], vinv), v128);
+            tr = vaddq_u16(tr, vshrq_n_u16(tr, 8));
+            tg = vaddq_u16(tg, vshrq_n_u16(tg, 8));
+            tb = vaddq_u16(tb, vshrq_n_u16(tb, 8));
+            uint8x8x4_t out;
+            out.val[0] = vshrn_n_u16(tr, 8);
+            out.val[1] = vshrn_n_u16(tg, 8);
+            out.val[2] = vshrn_n_u16(tb, 8);
+            out.val[3] = v255;
+            vst4_u8((uint8_t *)(dpx + x), out);
+        }
+    } else if (plane_alpha < 255 && blending == HWC_BLENDING_PREMULT) {
+        uint8x8_t vpa = vdup_n_u8(plane_alpha);
+        for (; x + 7 < dw; x += 8) {
+            uint8x8x4_t src = vld4_u8((const uint8_t *)(spx + x));
+            uint64_t a64 = vget_lane_u64(vreinterpret_u64_u8(src.val[3]), 0);
+            if (a64 == 0ULL) continue;
+            uint16x8_t ta = vaddq_u16(vmull_u8(src.val[3], vpa), v128);
+            ta = vaddq_u16(ta, vshrq_n_u16(ta, 8));
+            uint8x8_t sa = vshrn_n_u16(ta, 8);
+            uint8x8_t inv = vmvn_u8(sa);
+            uint8x8x4_t dst = vld4_u8((const uint8_t *)(dpx + x));
+            uint16x8_t tr = vqaddq_u16(vqaddq_u16(vmull_u8(src.val[0], vpa), vmull_u8(dst.val[0], inv)), v128);
+            uint16x8_t tg = vqaddq_u16(vqaddq_u16(vmull_u8(src.val[1], vpa), vmull_u8(dst.val[1], inv)), v128);
+            uint16x8_t tb = vqaddq_u16(vqaddq_u16(vmull_u8(src.val[2], vpa), vmull_u8(dst.val[2], inv)), v128);
+            tr = vqaddq_u16(tr, vshrq_n_u16(tr, 8));
+            tg = vqaddq_u16(tg, vshrq_n_u16(tg, 8));
+            tb = vqaddq_u16(tb, vshrq_n_u16(tb, 8));
+            uint8x8x4_t out;
+            out.val[0] = vshrn_n_u16(tr, 8);
+            out.val[1] = vshrn_n_u16(tg, 8);
+            out.val[2] = vshrn_n_u16(tb, 8);
+            out.val[3] = v255;
+            vst4_u8((uint8_t *)(dpx + x), out);
+        }
+    }
+#endif
+    for (; x < dw; x++) {
+        uint32_t px = spx[x];
+        uint32_t sa = src_opaque_alpha ? 255u : (px >> 24);
+        if (plane_alpha < 255) sa = fast_div255(sa * plane_alpha);
+        if (sa == 0u) continue;
+        if (sa == 255u) { dpx[x] = px | 0xFF000000u; continue; }
+        uint32_t sr = px & 0xFFu;
+        uint32_t sg = (px >> 8) & 0xFFu;
+        uint32_t sb = (px >> 16) & 0xFFu;
+        if (plane_alpha < 255 && blending == HWC_BLENDING_PREMULT) {
+            sr = fast_div255(sr * plane_alpha);
+            sg = fast_div255(sg * plane_alpha);
+            sb = fast_div255(sb * plane_alpha);
+        }
+        uint32_t dval = dpx[x];
+        uint32_t inv = 255u - sa;
+        uint32_t r, g, b;
+        if (blending == HWC_BLENDING_COVERAGE || (plane_alpha < 255 && src_opaque_alpha)) {
+            r = fast_div255(sr * sa + (dval & 0xFFu) * inv);
+            g = fast_div255(sg * sa + ((dval >> 8) & 0xFFu) * inv);
+            b = fast_div255(sb * sa + ((dval >> 16) & 0xFFu) * inv);
+        } else {
+            r = sr + fast_div255((dval & 0xFFu) * inv);
+            g = sg + fast_div255(((dval >> 8) & 0xFFu) * inv);
+            b = sb + fast_div255(((dval >> 16) & 0xFFu) * inv);
+            if (r > 255u) r = 255u;
+            if (g > 255u) g = 255u;
+            if (b > 255u) b = 255u;
+        }
+        dpx[x] = 0xFF000000u | (b << 16) | (g << 8) | r;
+    }
+}
+
+static void blit_layer_band(uint8_t *dst_base, uint32_t dst_stride, int screen_w, int screen_h,
+                            int clip_top, int clip_bot,
+                            const uint8_t *src_base, uint32_t src_stride, int src_fmt,
+                            int sx, int sy, int sw, int sh, int dl, int dt, int dw, int dh,
+                            int32_t blending, uint8_t plane_alpha, int is_bottom_over_black) {
     if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
-    if (dl + dw <= 0 || dt + dh <= 0 || dl >= screen_w || dt >= screen_h) return;
+    if (clip_top < 0) clip_top = 0;
+    if (clip_bot > screen_h) clip_bot = screen_h;
+    if (dl + dw <= 0 || dt + dh <= clip_top || dl >= screen_w || dt >= clip_bot) return;
     if (dl < 0) {
         int cut = -dl;
         int scut = (sw == dw) ? cut : (int)(((int64_t)cut * sw) / dw);
         sx += scut; sw -= scut; dl = 0; dw -= cut;
     }
-    if (dt < 0) {
-        int cut = -dt;
+    if (dt < clip_top) {
+        int cut = clip_top - dt;
         int scut = (sh == dh) ? cut : (int)(((int64_t)cut * sh) / dh);
-        sy += scut; sh -= scut; dt = 0; dh -= cut;
+        sy += scut; sh -= scut; dt = clip_top; dh -= cut;
     }
     if (dl + dw > screen_w) {
         int cut = (dl + dw) - screen_w;
         int scut = (sw == dw) ? cut : (int)(((int64_t)cut * sw) / dw);
         sw -= scut; dw -= cut;
     }
-    if (dt + dh > screen_h) {
-        int cut = (dt + dh) - screen_h;
+    if (dt + dh > clip_bot) {
+        int cut = (dt + dh) - clip_bot;
         int scut = (sh == dh) ? cut : (int)(((int64_t)cut * sh) / dh);
         sh -= scut; dh -= cut;
     }
@@ -298,7 +487,9 @@ static void blit_layer(uint8_t *dst_base, uint32_t dst_stride, int screen_w, int
         uint32_t y_step = (uint32_t)(((uint64_t)sh << 16) / (uint32_t)dh);
         uint32_t y_acc = 0;
         uint32_t row_buf[1024];
+        uint32_t scaled_row[600];
         int use_row_buf = (sx + sw <= 1024);
+        int use_scaled_neon = (!swap_rb && dw <= 600);
         int prev_src_y = -1;
         uint8_t *prev_dp = NULL;
         for (int y = 0; y < dh; y++, y_acc += y_step) {
@@ -309,63 +500,58 @@ static void blit_layer(uint8_t *dst_base, uint32_t dst_stride, int screen_w, int
                 memcpy(dp, prev_dp, (size_t)dw * 4u);
                 continue;
             }
-            const uint32_t *spx;
-            if (src_y != prev_src_y && use_row_buf) {
-                memcpy(row_buf, src_base + (size_t)src_y * src_stride + (size_t)sx * 4u, (size_t)sw * 4u);
-                spx = row_buf;
-            } else if (use_row_buf) {
-                spx = row_buf;
-            } else {
-                spx = (const uint32_t *)(src_base + (size_t)src_y * src_stride + (size_t)sx * 4u);
-            }
-            uint32_t x_acc = 0;
-            uint32_t *dpx = (uint32_t *)dp;
-            if (opaque && !swap_rb) {
-                for (int x = 0; x < dw; x++, x_acc += x_step) {
-                    int rx = (int)(x_acc >> 16);
-                    if (rx >= sw) rx = sw - 1;
-                    dpx[x] = spx[rx] | 0xFF000000u;
-                }
-            } else {
-                for (int x = 0; x < dw; x++, x_acc += x_step) {
-                    int rx = (int)(x_acc >> 16);
-                    if (rx >= sw) rx = sw - 1;
-                    uint32_t px = spx[rx];
-                    uint32_t sa = (blending == HWC_BLENDING_NONE || src_fmt == 2) ? 255u : (px >> 24);
-                    if (plane_alpha < 255) sa = fast_div255(sa * plane_alpha);
-                    if (sa == 0u) continue;
-                    if (sa == 255u && !swap_rb) {
-                        dpx[x] = px | 0xFF000000u;
+            if (use_scaled_neon) {
+                if (src_y != prev_src_y) {
+                    const uint32_t *spx;
+                    if (use_row_buf) {
+                        memcpy(row_buf, src_base + (size_t)src_y * src_stride + (size_t)sx * 4u, (size_t)sw * 4u);
+                        spx = row_buf;
+                    } else {
+                        spx = (const uint32_t *)(src_base + (size_t)src_y * src_stride + (size_t)sx * 4u);
+                    }
+                    uint32_t x_acc = 0;
+                    if (opaque) {
+                        uint32_t *dpx = (uint32_t *)dp;
+                        for (int x = 0; x < dw; x++, x_acc += x_step) {
+                            int rx = (int)(x_acc >> 16);
+                            if (rx >= sw) rx = sw - 1;
+                            dpx[x] = spx[rx] | 0xFF000000u;
+                        }
+                        prev_src_y = src_y;
+                        prev_dp = dp;
                         continue;
                     }
-                    uint32_t sr = swap_rb ? ((px >> 16) & 0xFFu) : (px & 0xFFu);
-                    uint32_t sg = (px >> 8) & 0xFFu;
-                    uint32_t sb = swap_rb ? (px & 0xFFu) : ((px >> 16) & 0xFFu);
-                    if (plane_alpha < 255 && blending == HWC_BLENDING_PREMULT) {
-                        sr = fast_div255(sr * plane_alpha);
-                        sg = fast_div255(sg * plane_alpha);
-                        sb = fast_div255(sb * plane_alpha);
+                    for (int x = 0; x < dw; x++, x_acc += x_step) {
+                        int rx = (int)(x_acc >> 16);
+                        if (rx >= sw) rx = sw - 1;
+                        scaled_row[x] = spx[rx];
                     }
-                    uint32_t dval = dpx[x];
-                    uint32_t dr = dval & 0xFFu;
-                    uint32_t dg = (dval >> 8) & 0xFFu;
-                    uint32_t db = (dval >> 16) & 0xFFu;
-                    uint32_t inv = 255u - sa;
-                    uint32_t r, g, b;
-                    if (blending == HWC_BLENDING_COVERAGE) {
-                        r = fast_div255(sr * sa + dr * inv);
-                        g = fast_div255(sg * sa + dg * inv);
-                        b = fast_div255(sb * sa + db * inv);
-                    } else {
-                        r = sr + fast_div255(dr * inv);
-                        g = sg + fast_div255(dg * inv);
-                        b = sb + fast_div255(db * inv);
-                        if (r > 255u) r = 255u;
-                        if (g > 255u) g = 255u;
-                        if (b > 255u) b = 255u;
-                    }
-                    dpx[x] = 0xFF000000u | (b << 16) | (g << 8) | r;
                 }
+                neon_blend_row((uint32_t *)dp, scaled_row, dw, blending, src_fmt, plane_alpha);
+                prev_src_y = src_y;
+                prev_dp = dp;
+                continue;
+            }
+            const uint32_t *spx = (const uint32_t *)(src_base + (size_t)src_y * src_stride + (size_t)sx * 4u);
+            uint32_t x_acc = 0;
+            uint32_t *dpx = (uint32_t *)dp;
+            for (int x = 0; x < dw; x++, x_acc += x_step) {
+                int rx = (int)(x_acc >> 16);
+                if (rx >= sw) rx = sw - 1;
+                uint32_t px = spx[rx];
+                uint32_t sa = (blending == HWC_BLENDING_NONE || src_fmt == 2) ? 255u : (px >> 24);
+                if (plane_alpha < 255) sa = fast_div255(sa * plane_alpha);
+                if (sa == 0u) continue;
+                uint32_t sr = swap_rb ? ((px >> 16) & 0xFFu) : (px & 0xFFu);
+                uint32_t sg = (px >> 8) & 0xFFu;
+                uint32_t sb = swap_rb ? (px & 0xFFu) : ((px >> 16) & 0xFFu);
+                if (sa == 255u) { dpx[x] = 0xFF000000u | (sb << 16) | (sg << 8) | sr; continue; }
+                uint32_t dval = dpx[x];
+                uint32_t inv = 255u - sa;
+                uint32_t r = fast_div255(sr * sa + (dval & 0xFFu) * inv);
+                uint32_t g = fast_div255(sg * sa + ((dval >> 8) & 0xFFu) * inv);
+                uint32_t b = fast_div255(sb * sa + ((dval >> 16) & 0xFFu) * inv);
+                dpx[x] = 0xFF000000u | (b << 16) | (g << 8) | r;
             }
             prev_src_y = src_y;
             prev_dp = dp;
@@ -385,120 +571,25 @@ static void blit_layer(uint8_t *dst_base, uint32_t dst_stride, int screen_w, int
             spx = (const uint32_t *)sraw;
         }
         uint32_t *dpx = (uint32_t *)(dst_base + (size_t)(dt + y) * dst_stride + (size_t)dl * 4u);
-        if (plane_alpha == 255 && blending == HWC_BLENDING_PREMULT && !swap_rb) {
-            int x = 0;
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-            uint8x8_t v255 = vdup_n_u8(255);
-            uint16x8_t v128 = vdupq_n_u16(128);
-            for (; x + 7 < dw; x += 8) {
-                uint8x8x4_t src = vld4_u8((const uint8_t *)(spx + x));
-                uint64_t a64 = vget_lane_u64(vreinterpret_u64_u8(src.val[3]), 0);
-                if (a64 == 0ULL) continue;
-                if (a64 == ~0ULL) {
-                    memcpy(dpx + x, spx + x, 32u);
-                    continue;
-                }
-                uint8x8_t inv = vmvn_u8(src.val[3]);
-                uint8x8x4_t dst = vld4_u8((const uint8_t *)(dpx + x));
-                uint16x8_t tr = vaddq_u16(vmull_u8(dst.val[0], inv), v128);
-                uint16x8_t tg = vaddq_u16(vmull_u8(dst.val[1], inv), v128);
-                uint16x8_t tb = vaddq_u16(vmull_u8(dst.val[2], inv), v128);
-                tr = vaddq_u16(tr, vshrq_n_u16(tr, 8));
-                tg = vaddq_u16(tg, vshrq_n_u16(tg, 8));
-                tb = vaddq_u16(tb, vshrq_n_u16(tb, 8));
-                uint8x8x4_t out;
-                out.val[0] = vqadd_u8(src.val[0], vshrn_n_u16(tr, 8));
-                out.val[1] = vqadd_u8(src.val[1], vshrn_n_u16(tg, 8));
-                out.val[2] = vqadd_u8(src.val[2], vshrn_n_u16(tb, 8));
-                out.val[3] = v255;
-                vst4_u8((uint8_t *)(dpx + x), out);
-            }
-#else
-            for (; x + 3 < dw; x += 4) {
-                uint32_t p0 = spx[x], p1 = spx[x + 1], p2 = spx[x + 2], p3 = spx[x + 3];
-                uint32_t a_or = (p0 | p1 | p2 | p3) & 0xFF000000u;
-                if (a_or == 0u) continue;
-                uint32_t a_and = (p0 & p1 & p2 & p3) & 0xFF000000u;
-                if (a_and == 0xFF000000u) {
-                    dpx[x] = p0; dpx[x + 1] = p1; dpx[x + 2] = p2; dpx[x + 3] = p3;
-                    continue;
-                }
-                for (int k = 0; k < 4; k++) {
-                    uint32_t px = spx[x + k];
-                    uint32_t sa = px >> 24;
-                    if (sa == 0u) continue;
-                    if (sa == 255u) { dpx[x + k] = px; continue; }
-                    uint32_t inv = 255u - sa;
-                    uint32_t dval = dpx[x + k];
-                    uint32_t r = (px & 0xFFu) + fast_div255((dval & 0xFFu) * inv);
-                    uint32_t g = ((px >> 8) & 0xFFu) + fast_div255(((dval >> 8) & 0xFFu) * inv);
-                    uint32_t b = ((px >> 16) & 0xFFu) + fast_div255(((dval >> 16) & 0xFFu) * inv);
-                    if (r > 255u) r = 255u;
-                    if (g > 255u) g = 255u;
-                    if (b > 255u) b = 255u;
-                    dpx[x + k] = 0xFF000000u | (b << 16) | (g << 8) | r;
-                }
-            }
-#endif
-            for (; x < dw; x++) {
-                uint32_t px = spx[x];
-                uint32_t sa = px >> 24;
-                if (sa == 0u) continue;
-                if (sa == 255u) { dpx[x] = px; continue; }
-                uint32_t inv = 255u - sa;
-                uint32_t dval = dpx[x];
-                uint32_t r = (px & 0xFFu) + fast_div255((dval & 0xFFu) * inv);
-                uint32_t g = ((px >> 8) & 0xFFu) + fast_div255(((dval >> 8) & 0xFFu) * inv);
-                uint32_t b = ((px >> 16) & 0xFFu) + fast_div255(((dval >> 16) & 0xFFu) * inv);
-                if (r > 255u) r = 255u;
-                if (g > 255u) g = 255u;
-                if (b > 255u) b = 255u;
-                dpx[x] = 0xFF000000u | (b << 16) | (g << 8) | r;
-            }
+        if (!swap_rb) {
+            neon_blend_row(dpx, spx, dw, blending, src_fmt, plane_alpha);
             continue;
         }
         for (int x = 0; x < dw; x++) {
             uint32_t px = spx[x];
             uint32_t sa = (blending == HWC_BLENDING_NONE || src_fmt == 2) ? 255u : (px >> 24);
-            if (plane_alpha < 255) {
-                sa = fast_div255(sa * plane_alpha);
-            }
+            if (plane_alpha < 255) sa = fast_div255(sa * plane_alpha);
             if (sa == 0u) continue;
-            if (sa == 255u && !swap_rb) {
-                dpx[x] = px | 0xFF000000u;
-                continue;
-            }
-            uint32_t sr = swap_rb ? ((px >> 16) & 0xFFu) : (px & 0xFFu);
+            uint32_t sr = (px >> 16) & 0xFFu;
             uint32_t sg = (px >> 8) & 0xFFu;
-            uint32_t sb = swap_rb ? (px & 0xFFu) : ((px >> 16) & 0xFFu);
-            if (plane_alpha < 255 && blending == HWC_BLENDING_PREMULT) {
-                sr = fast_div255(sr * plane_alpha);
-                sg = fast_div255(sg * plane_alpha);
-                sb = fast_div255(sb * plane_alpha);
-            }
-            if (sa == 255u) {
-                dpx[x] = 0xFF000000u | (sb << 16) | (sg << 8) | sr;
-            } else {
-                uint32_t dval = dpx[x];
-                uint32_t dr = dval & 0xFFu;
-                uint32_t dg = (dval >> 8) & 0xFFu;
-                uint32_t db = (dval >> 16) & 0xFFu;
-                uint32_t inv = 255u - sa;
-                uint32_t r, g, b;
-                if (blending == HWC_BLENDING_COVERAGE) {
-                    r = fast_div255(sr * sa + dr * inv);
-                    g = fast_div255(sg * sa + dg * inv);
-                    b = fast_div255(sb * sa + db * inv);
-                } else {
-                    r = sr + fast_div255(dr * inv);
-                    g = sg + fast_div255(dg * inv);
-                    b = sb + fast_div255(db * inv);
-                    if (r > 255u) r = 255u;
-                    if (g > 255u) g = 255u;
-                    if (b > 255u) b = 255u;
-                }
-                dpx[x] = 0xFF000000u | (b << 16) | (g << 8) | r;
-            }
+            uint32_t sb = px & 0xFFu;
+            if (sa == 255u) { dpx[x] = 0xFF000000u | (sb << 16) | (sg << 8) | sr; continue; }
+            uint32_t dval = dpx[x];
+            uint32_t inv = 255u - sa;
+            uint32_t r = fast_div255(sr * sa + (dval & 0xFFu) * inv);
+            uint32_t g = fast_div255(sg * sa + ((dval >> 8) & 0xFFu) * inv);
+            uint32_t b = fast_div255(sb * sa + ((dval >> 16) & 0xFFu) * inv);
+            dpx[x] = 0xFF000000u | (b << 16) | (g << 8) | r;
         }
     }
 }
@@ -552,6 +643,59 @@ static void dim_rect(uint8_t *dst_base, uint32_t dst_stride, int screen_w, int s
     }
 }
 
+static void fill_solid_rect(uint8_t *dst_base, uint32_t dst_stride, int screen_w, int screen_h,
+                            int dl, int dt, int dw, int dh, uint32_t rgba, uint8_t plane_alpha) {
+    uint32_t sa = (rgba >> 24) & 0xFFu;
+    if (plane_alpha < 255) sa = fast_div255(sa * plane_alpha);
+    if (sa == 0) return;
+    if (dl < 0) { dw += dl; dl = 0; }
+    if (dt < 0) { dh += dt; dt = 0; }
+    if (dl + dw > screen_w) dw = screen_w - dl;
+    if (dt + dh > screen_h) dh = screen_h - dt;
+    if (dw <= 0 || dh <= 0) return;
+    uint32_t sr = rgba & 0xFFu;
+    uint32_t sg = (rgba >> 8) & 0xFFu;
+    uint32_t sb = (rgba >> 16) & 0xFFu;
+    if (sr == 0 && sg == 0 && sb == 0) {
+        dim_rect(dst_base, dst_stride, screen_w, screen_h, dl, dt, dw, dh, (uint8_t)sa);
+        return;
+    }
+    if (sa == 255) {
+        uint32_t px = 0xFF000000u | (sb << 16) | (sg << 8) | sr;
+        for (int y = 0; y < dh; y++) {
+            uint32_t *dpx = (uint32_t *)(dst_base + (size_t)(dt + y) * dst_stride + (size_t)dl * 4u);
+            for (int x = 0; x < dw; x++) dpx[x] = px;
+        }
+        return;
+    }
+    uint32_t inv = 255u - sa;
+    for (int y = 0; y < dh; y++) {
+        uint32_t *dpx = (uint32_t *)(dst_base + (size_t)(dt + y) * dst_stride + (size_t)dl * 4u);
+        for (int x = 0; x < dw; x++) {
+            uint32_t v = dpx[x];
+            uint32_t r = fast_div255(sr * sa + (v & 0xFFu) * inv);
+            uint32_t g = fast_div255(sg * sa + ((v >> 8) & 0xFFu) * inv);
+            uint32_t b = fast_div255(sb * sa + ((v >> 16) & 0xFFu) * inv);
+            dpx[x] = 0xFF000000u | (b << 16) | (g << 8) | r;
+        }
+    }
+}
+
+static uint32_t sample_buf_hash(const uint8_t *base, uint32_t stride, int sx, int sy, int sw, int sh) {
+    uint32_t h = 2166136261u;
+    if (sw <= 0 || sh <= 0) return h;
+    for (int i = 0; i < 4; i++) {
+        int y = sy + (sh * (i * 2 + 1)) / 8;
+        const uint32_t *row = (const uint32_t *)(base + (size_t)y * stride);
+        for (int j = 0; j < 4; j++) {
+            int x = sx + (sw * (j * 2 + 1)) / 8;
+            h ^= row[x];
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
 static int hwc_prepare(hwc_composer_device_1_t *dev, size_t numDisplays, hwc_display_contents_1_t **displays) {
     fb_hwc_ctx_t *ctx = (fb_hwc_ctx_t *)dev;
     if (!displays || numDisplays == 0 || !displays[0]) return 0;
@@ -561,30 +705,32 @@ static int hwc_prepare(hwc_composer_device_1_t *dev, size_t numDisplays, hwc_dis
 
     int app_layers = 0;
     int all_ok = 1;
+    int has_anim = 0;
     for (size_t i = 0; i < d->numHwLayers; i++) {
         if (d->hwLayers[i].compositionType == HWC_FRAMEBUFFER_TARGET) continue;
         app_layers++;
-        if (!can_overlay_layer(&d->hwLayers[i], w, h)) {
-            static int rej_cnt = 0;
-            if ((++rej_cnt % 60) == 1) {
-                hwc_layer_1_t *rl = &d->hwLayers[i];
-                LOGI("ovl_rej[%zu/%zu]: h=%p fl=0x%x tr=%u bl=0x%x pa=%u df=(%d,%d,%d,%d) sc=(%.0f,%.0f,%.0f,%.0f)",
-                     i, d->numHwLayers, rl->handle, rl->flags, rl->transform, rl->blending, rl->planeAlpha,
-                     rl->displayFrame.left, rl->displayFrame.top, rl->displayFrame.right, rl->displayFrame.bottom,
-                     rl->sourceCropf.left, rl->sourceCropf.top, rl->sourceCropf.right, rl->sourceCropf.bottom);
-            }
+        hwc_layer_1_t *rl = &d->hwLayers[i];
+        if (!can_overlay_layer(rl, w, h)) {
             all_ok = 0;
             break;
+        }
+        if (rl->handle && app_layers > 1) {
+            int dw = rl->displayFrame.right - rl->displayFrame.left;
+            int dh = rl->displayFrame.bottom - rl->displayFrame.top;
+            int sw = (int)(rl->sourceCropf.right - rl->sourceCropf.left + 0.5f);
+            int sh = (int)(rl->sourceCropf.bottom - rl->sourceCropf.top + 0.5f);
+            if (rl->planeAlpha < 255 || sw != dw || sh != dh) {
+                has_anim = 1;
+            }
         }
     }
 
     int use_ovl = (app_layers > 0 && all_ok);
+    (void)has_anim;
     for (size_t i = 0; i < d->numHwLayers; i++) {
         if (d->hwLayers[i].compositionType == HWC_FRAMEBUFFER_TARGET) continue;
         if (use_ovl) {
             if (!d->hwLayers[i].handle && (d->hwLayers[i].flags & 1u)) {
-                /* Leave HWC_SKIP_LAYER dim layer as FRAMEBUFFER? No: HWC2On1Adapter ignores prepare on SKIP_LAYER,
-                   so keep real buffer layers in OVERLAY! */
                 d->hwLayers[i].compositionType = HWC_FRAMEBUFFER;
             } else {
                 d->hwLayers[i].compositionType = HWC_OVERLAY;
@@ -594,6 +740,97 @@ static int hwc_prepare(hwc_composer_device_1_t *dev, size_t numDisplays, hwc_dis
         }
     }
     return 0;
+}
+
+static void execute_band(fb_hwc_ctx_t *ctx, int band_id) {
+    int h = ctx->job_h;
+    int w = ctx->job_w;
+    uint32_t stride = ctx->job_stride;
+    int y0 = (h * band_id) / NUM_COMP_BANDS;
+    int y1 = (h * (band_id + 1)) / NUM_COMP_BANDS;
+    if (y1 <= y0) return;
+
+    /* Per-band direct-to-fb fast path: if only 1 opaque unscaled layer touches [y0, y1), skip shadow_buf! */
+    int touch_cnt = 0;
+    int touch_idx = -1;
+    for (int i = 0; i < ctx->job_num_layers; i++) {
+        const comp_layer_job_t *j = &ctx->job_layers[i];
+        if (j->use_wp_cache || (j->dt < y1 && j->dt + j->dh > y0)) {
+            touch_cnt++;
+            touch_idx = i;
+        }
+    }
+    if (touch_cnt == 1 && !ctx->job_need_clear) {
+        const comp_layer_job_t *j = &ctx->job_layers[touch_idx];
+        if (!j->is_solid && !j->use_wp_cache && j->plane_alpha == 255 && j->fmt != 5 &&
+            j->sw == j->dw && j->sh == j->dh && j->dl <= 0 && j->dl + j->dw >= w &&
+            j->dt <= y0 && j->dt + j->dh >= y1 &&
+            (j->blending == HWC_BLENDING_NONE || j->fmt == 2 || j->blending == HWC_BLENDING_PREMULT)) {
+            blit_layer_band(ctx->job_dst, stride, w, h, y0, y1, j->lv, j->ls, j->fmt,
+                            j->sx, j->sy, j->sw, j->sh, j->dl, j->dt, j->dw, j->dh,
+                            j->blending, j->plane_alpha, 1);
+            return;
+        }
+    }
+
+    uint8_t *comp = ctx->job_comp;
+    if (ctx->job_need_clear) {
+        memset(comp + (size_t)y0 * stride, 0, (size_t)(y1 - y0) * stride);
+    }
+    for (int i = 0; i < ctx->job_num_layers; i++) {
+        const comp_layer_job_t *j = &ctx->job_layers[i];
+        if (j->use_wp_cache) {
+            memcpy(comp + (size_t)y0 * stride, ctx->wp_cache + (size_t)y0 * stride, (size_t)(y1 - y0) * stride);
+            continue;
+        }
+        if (j->is_solid) {
+            int dt = j->dt, db = j->dt + j->dh;
+            if (dt < y0) dt = y0;
+            if (db > y1) db = y1;
+            if (db > dt) {
+                uint32_t bg = j->bg_color;
+                if ((bg & 0x00FFFFFFu) == 0) {
+                    if (!j->is_bottom) dim_rect(comp, stride, w, h, j->dl, dt, j->dw, db - dt, j->plane_alpha);
+                } else {
+                    fill_solid_rect(comp, stride, w, h, j->dl, dt, j->dw, db - dt,
+                                    j->is_bottom ? (bg | 0xFF000000u) : bg, j->plane_alpha);
+                }
+            }
+            continue;
+        }
+        if (j->dt >= y1 || j->dt + j->dh <= y0) continue;
+        blit_layer_band(comp, stride, w, h, y0, y1, j->lv, j->ls, j->fmt,
+                        j->sx, j->sy, j->sw, j->sh, j->dl, j->dt, j->dw, j->dh,
+                        j->blending, j->plane_alpha, j->is_bottom);
+    }
+    if (ctx->job_copy_to_fb && comp != ctx->job_dst) {
+        memcpy(ctx->job_dst + (size_t)y0 * stride, comp + (size_t)y0 * stride, (size_t)(y1 - y0) * stride);
+    }
+}
+
+static void *band_worker_loop(void *arg) {
+    band_worker_t *bw = (band_worker_t *)arg;
+    fb_hwc_ctx_t *ctx = bw->ctx;
+    uint32_t my_gen = 0;
+    pthread_mutex_lock(&ctx->job_lock);
+    while (!ctx->stop_thread) {
+        while (ctx->job_gen == my_gen && !ctx->stop_thread) {
+            pthread_cond_wait(&ctx->job_start_cond, &ctx->job_lock);
+        }
+        if (ctx->stop_thread) break;
+        my_gen = ctx->job_gen;
+        pthread_mutex_unlock(&ctx->job_lock);
+
+        execute_band(ctx, bw->band_id);
+
+        pthread_mutex_lock(&ctx->job_lock);
+        ctx->job_done_cnt++;
+        if (ctx->job_done_cnt >= (NUM_COMP_BANDS - 1)) {
+            pthread_cond_signal(&ctx->job_done_cond);
+        }
+    }
+    pthread_mutex_unlock(&ctx->job_lock);
+    return NULL;
 }
 
 static int hwc_set(hwc_composer_device_1_t *dev, size_t numDisplays, hwc_display_contents_1_t **displays) {
@@ -635,9 +872,70 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t numDisplays, hwc_display
         }
         int64_t t_flush = (mono_ns() - t0) / 1000LL;
         int64_t t_sync = 0, t_blit = 0;
-        uint8_t *comp = (ctx->shadow_buf && ctx->shadow_size >= (size_t)h * dst_stride) ? ctx->shadow_buf : dst_base;
+
+        /* Occlusion culling: find highest opaque fullscreen layer (buffer OR solid color) */
+        size_t start_i = 0;
+        for (size_t i = d->numHwLayers; i > 0; i--) {
+            hwc_layer_1_t *l = &d->hwLayers[i - 1];
+            if (l->compositionType == HWC_FRAMEBUFFER_TARGET) continue;
+            if (l->displayFrame.left > 0 || l->displayFrame.top > 0 ||
+                l->displayFrame.right < w || l->displayFrame.bottom < h) continue;
+            if (!l->handle) {
+                uint32_t bg = l->backgroundColor;
+                if (l->planeAlpha == 255 && ((bg & 0x00FFFFFFu) == 0 || (bg >> 24) == 255)) {
+                    start_i = i - 1;
+                    break;
+                }
+                continue;
+            }
+            if (l->compositionType != HWC_OVERLAY || l->planeAlpha != 255) continue;
+            int fmt = ((l->handle->numFds + l->handle->numInts) > 3) ? l->handle->data[3] : 1;
+            if (l->blending != HWC_BLENDING_NONE && fmt != 2) continue;
+            start_i = i - 1;
+            break;
+        }
+
+        /* Fast path: single visible fullscreen opaque unscaled layer -> blit directly to fb_map */
+        int direct_fb = 0;
+        int vis_layers = 0;
+        for (size_t i = start_i; i < d->numHwLayers; i++) {
+            hwc_layer_1_t *l = &d->hwLayers[i];
+            if (l->compositionType == HWC_FRAMEBUFFER_TARGET) continue;
+            if (l->compositionType != HWC_OVERLAY && l->handle != NULL) continue;
+            if (l->planeAlpha == 0) continue;
+            vis_layers++;
+        }
+        if (vis_layers == 1) {
+            for (size_t i = start_i; i < d->numHwLayers; i++) {
+                hwc_layer_1_t *l = &d->hwLayers[i];
+                if (l->compositionType != HWC_OVERLAY || !l->handle || l->planeAlpha == 0) continue;
+                int dl = l->displayFrame.left, dt = l->displayFrame.top;
+                int dw = l->displayFrame.right - dl, dh = l->displayFrame.bottom - dt;
+                int sw = (int)(l->sourceCropf.right - l->sourceCropf.left + 0.5f);
+                int sh = (int)(l->sourceCropf.bottom - l->sourceCropf.top + 0.5f);
+                int fmt = ((l->handle->numFds + l->handle->numInts) > 3) ? l->handle->data[3] : 1;
+                if (dl == 0 && dt == 0 && dw == w && dh == h && sw == w && sh == h &&
+                    l->planeAlpha == 255 && fmt != 5 &&
+                    (l->blending == HWC_BLENDING_NONE || fmt == 2 || l->blending == HWC_BLENDING_PREMULT)) {
+                    direct_fb = 1;
+                }
+                break;
+            }
+        }
+
+        uint8_t *comp = (!direct_fb && ctx->shadow_buf && ctx->shadow_size >= (size_t)h * dst_stride) ? ctx->shadow_buf : dst_base;
+        buffer_handle_t locked_handles[MAX_JOB_LAYERS];
+        int locked_cnt = 0;
+        int job_cnt = 0;
+        int need_clear = 0;
         int cleared = 0;
-        for (size_t i = 0; i < d->numHwLayers; i++) {
+        int save_wp = 0;
+        buffer_handle_t save_wp_h = NULL;
+        int save_wp_fd = -1;
+        uint32_t save_wp_hash = 0;
+        int save_wp_sx = 0, save_wp_sy = 0, save_wp_sw = 0, save_wp_sh = 0, save_wp_dw = 0, save_wp_dh = 0;
+
+        for (size_t i = start_i; i < d->numHwLayers && job_cnt < MAX_JOB_LAYERS; i++) {
             hwc_layer_1_t *l = &d->hwLayers[i];
             if (l->compositionType == HWC_FRAMEBUFFER_TARGET) continue;
             if (l->compositionType != HWC_OVERLAY && l->handle != NULL) continue;
@@ -647,15 +945,14 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t numDisplays, hwc_display
             int dw = l->displayFrame.right - dl;
             int dh = l->displayFrame.bottom - dt;
             if (!l->handle) {
-                if (!cleared) {
-                    memset(comp, 0, (size_t)h * dst_stride);
-                    cleared = 1;
-                } else {
-                    int64_t tb = mono_ns();
-                    dim_rect(comp, dst_stride, w, h, dl, dt, dw, dh, l->planeAlpha);
-                    t_blit += (mono_ns() - tb) / 1000LL;
-                }
-                did_draw = 1;
+                comp_layer_job_t *j = &ctx->job_layers[job_cnt++];
+                memset(j, 0, sizeof(*j));
+                j->is_solid = 1;
+                j->is_bottom = (uint8_t)(!cleared);
+                j->dl = dl; j->dt = dt; j->dw = dw; j->dh = dh;
+                j->plane_alpha = l->planeAlpha;
+                j->bg_color = l->backgroundColor;
+                if (!cleared) { need_clear = 1; cleared = 1; }
                 continue;
             }
             int sx = (int)(l->sourceCropf.left + 0.5f);
@@ -668,21 +965,8 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t numDisplays, hwc_display
             if (!cleared) {
                 int fast_opaque = (l->planeAlpha == 255 && fmt != 5 &&
                                    (l->blending == HWC_BLENDING_NONE || fmt == 2 || l->blending == HWC_BLENDING_PREMULT));
-                if (!(covers_full && fast_opaque)) {
-                    memset(comp, 0, (size_t)h * dst_stride);
-                }
+                if (!(covers_full && fast_opaque)) need_clear = 1;
                 cleared = 1;
-            }
-            if (is_bottom && covers_full && (sw != dw || sh != dh) &&
-                ctx->wp_cache && ctx->wp_cache_size >= (size_t)h * dst_stride &&
-                ctx->wp_handle == l->handle &&
-                ctx->wp_sx == sx && ctx->wp_sy == sy && ctx->wp_sw == sw && ctx->wp_sh == sh &&
-                ctx->wp_dw == dw && ctx->wp_dh == dh) {
-                int64_t tb = mono_ns();
-                memcpy(comp, ctx->wp_cache, (size_t)h * dst_stride);
-                t_blit += (mono_ns() - tb) / 1000LL;
-                did_draw = 1;
-                continue;
             }
             void *lv = NULL;
             if (ctx->gralloc->lock(ctx->gralloc, l->handle, 0x3, 0, 0, sx + sw, sy + sh, &lv) == 0 && lv) {
@@ -691,46 +975,95 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t numDisplays, hwc_display
                     ctx->gralloc_sync(l->handle);
                     t_sync += (mono_ns() - ts) / 1000LL;
                 }
-                int64_t tb = mono_ns();
                 uint32_t ls = get_handle_stride(l->handle, sx + sw);
-                blit_layer(comp, dst_stride, w, h, (const uint8_t *)lv, ls, fmt,
-                           sx, sy, sw, sh, dl, dt, dw, dh, l->blending, l->planeAlpha, is_bottom);
-                t_blit += (mono_ns() - tb) / 1000LL;
-                ctx->gralloc->unlock(ctx->gralloc, l->handle);
-                if (is_bottom && covers_full && (sw != dw || sh != dh) &&
-                    ctx->wp_cache && ctx->wp_cache_size >= (size_t)h * dst_stride) {
-                    memcpy(ctx->wp_cache, comp, (size_t)h * dst_stride);
-                    ctx->wp_handle = l->handle;
+                int lfd = (l->handle->numFds > 0) ? l->handle->data[0] : -1;
+                int want_wp = (is_bottom && covers_full && (sw != dw || sh != dh) &&
+                               ctx->wp_cache && ctx->wp_cache_size >= (size_t)h * dst_stride);
+                uint32_t cur_hash = want_wp ? sample_buf_hash((const uint8_t *)lv, ls, sx, sy, sw, sh) : 0;
+                comp_layer_job_t *j = &ctx->job_layers[job_cnt++];
+                memset(j, 0, sizeof(*j));
+                if (want_wp &&
+                    ctx->wp_handle == l->handle && ctx->wp_fd == lfd && ctx->wp_hash == cur_hash &&
+                    ctx->wp_sx == sx && ctx->wp_sy == sy && ctx->wp_sw == sw && ctx->wp_sh == sh &&
+                    ctx->wp_dw == dw && ctx->wp_dh == dh) {
+                    j->use_wp_cache = 1;
+                    ctx->gralloc->unlock(ctx->gralloc, l->handle);
+                } else if (want_wp) {
+                    blit_layer_band(ctx->wp_cache, dst_stride, w, h, 0, h, (const uint8_t *)lv, ls, fmt,
+                                    sx, sy, sw, sh, dl, dt, dw, dh, l->blending, l->planeAlpha, 1);
+                    ctx->wp_handle = l->handle; ctx->wp_fd = lfd; ctx->wp_hash = cur_hash;
                     ctx->wp_sx = sx; ctx->wp_sy = sy; ctx->wp_sw = sw; ctx->wp_sh = sh;
                     ctx->wp_dw = dw; ctx->wp_dh = dh;
+                    j->use_wp_cache = 1;
+                    ctx->gralloc->unlock(ctx->gralloc, l->handle);
+                } else {
+                    j->lv = (const uint8_t *)lv;
+                    j->ls = ls; j->fmt = fmt;
+                    j->sx = sx; j->sy = sy; j->sw = sw; j->sh = sh;
+                    j->dl = dl; j->dt = dt; j->dw = dw; j->dh = dh;
+                    j->blending = l->blending;
+                    j->plane_alpha = l->planeAlpha;
+                    j->is_bottom = (uint8_t)is_bottom;
+                    locked_handles[locked_cnt++] = l->handle;
                 }
-                did_draw = 1;
             }
         }
-        int64_t t_fb = 0;
-        if (did_draw && comp != dst_base) {
-            int64_t tf = mono_ns();
-            memcpy(dst_base, comp, (size_t)h * dst_stride);
-            t_fb = (mono_ns() - tf) / 1000LL;
+
+        if (job_cnt > 0) {
+            int64_t tb = mono_ns();
+            ctx->job_num_layers = job_cnt;
+            ctx->job_need_clear = need_clear;
+            ctx->job_copy_to_fb = (comp != dst_base);
+            ctx->job_comp = comp;
+            ctx->job_dst = dst_base;
+            ctx->job_stride = dst_stride;
+            ctx->job_w = w;
+            ctx->job_h = h;
+
+            pthread_mutex_lock(&ctx->job_lock);
+            ctx->job_done_cnt = 0;
+            ctx->job_gen++;
+            pthread_cond_broadcast(&ctx->job_start_cond);
+            pthread_mutex_unlock(&ctx->job_lock);
+
+            execute_band(ctx, 0);
+
+            pthread_mutex_lock(&ctx->job_lock);
+            while (ctx->job_done_cnt < (NUM_COMP_BANDS - 1) && !ctx->stop_thread) {
+                pthread_cond_wait(&ctx->job_done_cond, &ctx->job_lock);
+            }
+            pthread_mutex_unlock(&ctx->job_lock);
+            t_blit = (mono_ns() - tb) / 1000LL;
+
+            for (int k = 0; k < locked_cnt; k++) {
+                ctx->gralloc->unlock(ctx->gralloc, locked_handles[k]);
+            }
+            if (save_wp && job_cnt == 1) {
+                memcpy(ctx->wp_cache, comp, (size_t)h * dst_stride);
+                ctx->wp_handle = save_wp_h; ctx->wp_fd = save_wp_fd; ctx->wp_hash = save_wp_hash;
+                ctx->wp_sx = save_wp_sx; ctx->wp_sy = save_wp_sy; ctx->wp_sw = save_wp_sw; ctx->wp_sh = save_wp_sh;
+                ctx->wp_dw = save_wp_dw; ctx->wp_dh = save_wp_dh;
+            }
+            did_draw = 1;
         }
         static int slow_cnt = 0;
         int64_t dt_us = (mono_ns() - t0) / 1000LL;
         if (dt_us > 12000 && ((++slow_cnt % 15) == 1)) {
-            LOGI("hwc_ovl_slow: ovl=%d dt=%lldus (flush=%lld sync=%lld blit=%lld fb=%lld)",
-                 ovl_count, (long long)dt_us, (long long)t_flush, (long long)t_sync, (long long)t_blit, (long long)t_fb);
+            LOGI("hwc_ovl_slow: ovl=%d vis=%d dt=%lldus (flush=%lld sync=%lld par=%lld)",
+                 ovl_count, job_cnt, (long long)dt_us, (long long)t_flush, (long long)t_sync, (long long)t_blit);
         }
     } else if (fb_target && fb_target->handle) {
         void *vaddr = NULL;
         if (ctx->gralloc->lock(ctx->gralloc, fb_target->handle, 0x3, 0, 0, w, h, &vaddr) == 0 && vaddr) {
-            if (ctx->ion_fd >= 0 && ctx->ion_flush_all) {
-                ctx->ion_flush_all(ctx->ion_fd);
-            }
             if (ctx->gralloc_sync) {
                 ctx->gralloc_sync(fb_target->handle);
             }
+            if (ctx->ion_fd >= 0 && ctx->ion_flush_all) {
+                ctx->ion_flush_all(ctx->ion_fd);
+            }
             uint32_t src_stride = get_handle_stride(fb_target->handle, w);
-            blit_layer(dst_base, dst_stride, w, h, (const uint8_t *)vaddr, src_stride, ctx->swap_rb ? 5 : 1,
-                       0, 0, w, h, 0, 0, w, h, HWC_BLENDING_NONE, 255, 1);
+            blit_layer_band(dst_base, dst_stride, w, h, 0, h, (const uint8_t *)vaddr, src_stride, ctx->swap_rb ? 5 : 1,
+                            0, 0, w, h, 0, 0, w, h, HWC_BLENDING_NONE, 255, 1);
             ctx->gralloc->unlock(ctx->gralloc, fb_target->handle);
             did_draw = 1;
         }
@@ -738,9 +1071,6 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t numDisplays, hwc_display
 
     if (did_draw) {
         __sync_synchronize();
-        if (ctx->ion_fd >= 0 && ctx->ion_flush_all) {
-            ctx->ion_flush_all(ctx->ion_fd);
-        }
         ctx->vinfo.yoffset = (uint32_t)(next_buf * h);
         ctx->vinfo.activate = FB_ACTIVATE_VBL;
         int pan_rc = ioctl(ctx->fb_fd, FBIOPAN_DISPLAY, &ctx->vinfo);
@@ -767,11 +1097,21 @@ static int hwc_eventControl(hwc_composer_device_1_t *dev, int disp, int event, i
     return -EINVAL;
 }
 
+static void set_gpu_opp(const char *val) {
+    int fd = open("/proc/gpufreq/gpufreq_opp_freq", O_WRONLY);
+    if (fd >= 0) {
+        ssize_t r = write(fd, val, strlen(val));
+        (void)r;
+        close(fd);
+    }
+}
+
 static int hwc_blank(hwc_composer_device_1_t *dev, int disp, int blank) {
     fb_hwc_ctx_t *ctx = (fb_hwc_ctx_t *)dev;
     LOGI("hwc_blank disp=%d mode=%d -> %s", disp, blank, (blank == 0) ? "POWERDOWN" : "UNBLANK");
     if (disp == 0 && ctx->fb_fd >= 0) {
         ioctl(ctx->fb_fd, FBIOBLANK, (blank == 0) ? FB_BLANK_POWERDOWN : FB_BLANK_UNBLANK);
+        set_gpu_opp((blank == 0) ? "0\n" : "598000\n");
     }
     return 0;
 }
@@ -834,7 +1174,23 @@ static int hwc_setActiveConfig(hwc_composer_device_1_t *dev, int disp, int index
 static int hwc_close(hw_device_t *device) {
     fb_hwc_ctx_t *ctx = (fb_hwc_ctx_t *)device;
     ctx->stop_thread = 1;
+    pthread_mutex_lock(&ctx->pan_lock);
+    pthread_cond_broadcast(&ctx->pan_cond);
+    pthread_mutex_unlock(&ctx->pan_lock);
+    pthread_mutex_lock(&ctx->job_lock);
+    pthread_cond_broadcast(&ctx->job_start_cond);
+    pthread_cond_broadcast(&ctx->job_done_cond);
+    pthread_mutex_unlock(&ctx->job_lock);
+    for (int i = 0; i < NUM_COMP_BANDS - 1; i++) {
+        pthread_join(ctx->workers[i].thread, NULL);
+    }
+    pthread_join(ctx->pan_thread, NULL);
     pthread_join(ctx->vsync_thread, NULL);
+    pthread_cond_destroy(&ctx->job_done_cond);
+    pthread_cond_destroy(&ctx->job_start_cond);
+    pthread_mutex_destroy(&ctx->job_lock);
+    pthread_cond_destroy(&ctx->pan_cond);
+    pthread_mutex_destroy(&ctx->pan_lock);
     if (ctx->wp_cache) free(ctx->wp_cache);
     if (ctx->shadow_buf) free(ctx->shadow_buf);
     if (ctx->fb_map && ctx->fb_map != MAP_FAILED) munmap(ctx->fb_map, ctx->fb_size);
@@ -917,6 +1273,19 @@ static int hwc_open(const hw_module_t *module, const char *name, hw_device_t **d
         }
     }
 
+    pthread_mutex_init(&ctx->pan_lock, NULL);
+    pthread_cond_init(&ctx->pan_cond, NULL);
+    ctx->pan_display_buf = 0;
+    ctx->pan_inflight_buf = -1;
+    pthread_mutex_init(&ctx->job_lock, NULL);
+    pthread_cond_init(&ctx->job_start_cond, NULL);
+    pthread_cond_init(&ctx->job_done_cond, NULL);
+    for (int i = 0; i < NUM_COMP_BANDS - 1; i++) {
+        ctx->workers[i].ctx = ctx;
+        ctx->workers[i].band_id = i + 1;
+        pthread_create(&ctx->workers[i].thread, NULL, band_worker_loop, &ctx->workers[i]);
+    }
+    pthread_create(&ctx->pan_thread, NULL, pan_loop, ctx);
     pthread_create(&ctx->vsync_thread, NULL, vsync_loop, ctx);
     *device = &ctx->dev.common;
     return 0;

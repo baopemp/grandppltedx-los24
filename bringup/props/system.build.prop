@@ -1,0 +1,276 @@
+####################################
+# from generate-common-build-props
+# These properties identify this partition image.
+####################################
+ro.product.system.brand=samsung
+ro.product.system.device=grandppltedx
+ro.product.system.manufacturer=samsung
+ro.product.system.model=SM-G532G
+ro.product.system.name=lineage_grandppltedx
+ro.system.product.cpu.abilist=armeabi-v7a,armeabi
+ro.system.product.cpu.abilist32=armeabi-v7a,armeabi
+ro.system.product.cpu.abilist64=
+ro.system.build.date=Fri Dec 25 15:19:07 CET 2026
+ro.system.build.date.utc=1798208347
+ro.system.build.fingerprint=samsung/lineage_grandppltedx/grandppltedx:17/CP2A.260605.016/20261225:userdebug/test-keys
+ro.system.build.id=CP2A.260605.016
+ro.system.build.uuid=tcHI3F49vmnuPCRdvL1TQ4ikMX8TunuUkYw7FxYKLIU
+ro.system.build.tags=test-keys
+ro.system.build.type=userdebug
+ro.system.build.version.incremental=1798208347
+ro.system.build.version.release=17
+ro.system.build.version.release_or_codename=17
+ro.system.build.version.sdk=37
+ro.system.build.version.sdk_full=37.0
+####################################
+# from gen_build_prop.py:generate_build_info
+####################################
+# begin build properties
+ro.build.fingerprint=samsung/grandppltedx/grandppltedx:6.0.1/MMB29T/G532GDXU1AQA3:user/release-keys
+ro.build.id=CP2A.260605.016
+ro.build.uuid=tcHI3F49vmnuPCRdvL1TQ4ikMX8TunuUkYw7FxYKLIU
+ro.build.display.id=CP2A.260605.016
+ro.build.version.incremental=1798208347
+ro.build.version.sdk=37
+ro.build.version.sdk_full=37.0
+ro.build.version.preview_sdk=0
+ro.build.version.preview_sdk_fingerprint=REL
+ro.build.version.codename=REL
+ro.build.version.all_codenames=REL
+ro.build.version.known_codenames=Base,Base11,Cupcake,Donut,Eclair,Eclair01,EclairMr1,Froyo,Gingerbread,GingerbreadMr1,Honeycomb,HoneycombMr1,HoneycombMr2,IceCreamSandwich,IceCreamSandwichMr1,JellyBean,JellyBeanMr1,JellyBeanMr2,Kitkat,KitkatWatch,Lollipop,LollipopMr1,M,N,NMr1,O,OMr1,P,Q,R,S,Sv2,Tiramisu,UpsideDownCake,VanillaIceCream,Baklava,CANARY,CinnamonBun
+ro.build.version.release=17
+ro.build.version.release_or_codename=17
+ro.build.version.release_or_preview_display=17
+ro.build.version.security_patch=2026-12-01
+ro.build.version.base_os=
+ro.build.version.min_supported_target_sdk=28
+ro.build.date=Fri Dec 25 15:19:07 CET 2026
+ro.build.date.utc=1798208347
+ro.build.type=userdebug
+ro.build.user=rinando
+ro.build.host=isakh
+ro.build.tags=test-keys
+ro.build.flavor=lineage_grandppltedx-userdebug
+ro.lineage.device=grandppltedx
+# ro.product.cpu.abi and ro.product.cpu.abi2 are obsolete,
+# use ro.product.cpu.abilist instead.
+ro.product.cpu.abi=armeabi-v7a
+ro.product.cpu.abi2=armeabi
+ro.product.locale=en-US
+ro.wifi.channels=
+# Do not try to parse description or thumbprint
+ro.build.description=lineage_grandppltedx-userdebug 17 CP2A.260605.016 20261225 test-keys
+# end build properties
+####################################
+# from build/make/target/board/go_defaults.prop
+####################################
+#
+# Copyright (C) 2017 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+####################################
+# from build/make/target/board/go_defaults_common.prop
+####################################
+#
+# Copyright (C) 2017 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Sets Android Go recommended default values for propreties.
+# Set lowram options
+ro.lmk.critical_upgrade=true
+ro.lmk.upgrade_pressure=40
+ro.lmk.downgrade_pressure=60
+ro.lmk.kill_heaviest_task=false
+# set threshold to filter unused apps
+pm.dexopt.downgrade_after_inactive_days=10
+# set the compiler filter for shared apks to quicken.
+# Rationale: speed has a lot of dex code expansion, it uses more ram and space
+# compared to quicken. Using quicken for shared APKs on Go devices may save RAM.
+# Note that this is a trade-off: here we trade clean pages for dirty pages,
+# extra cpu and battery. That's because the quicken files will be jit-ed in all
+# the processes that load of shared apk and the code cache is not shared.
+# Some notable apps that will be affected by this are gms and chrome.
+# b/65591595.
+pm.dexopt.shared=quicken
+# Default heap sizes. Allow up to 256m for large heaps to make sure a single app
+# doesn't take all of the RAM.
+dalvik.vm.heapgrowthlimit=128m
+dalvik.vm.heapsize=256m
+####################################
+# from device/samsung/grandppltedx/system.prop
+####################################
+#
+# system.prop for grandppltedx
+#
+vendor.rild.libpath=/vendor/lib/libsec-ril.so
+vendor.rild.libargs=-d /dev/ttyS0
+ro.ril.telephony.mqanelements=5
+ro.ril.telephony.nstrings=4
+# EGL blobs crash on screen off
+ro.egl.destroy_after_detach=true
+# Linear brightness slider
+sys.brightness.disable_gamma_conversion=true
+####################################
+# from variable ADDITIONAL_SYSTEM_PROPERTIES
+####################################
+wifi.interface=wlan0
+wifi.supplicant_scan_interval=30
+net.tethering.noprovisioning=true
+ro.config.small_battery=true
+ro.charger.enable_suspend=true
+ro.adb.nonblocking_ffs=true
+media.settings.xml=/vendor/etc/media_profiles.xml
+media.stagefright.legacyencoder=true
+media.stagefright.less-secure=true
+debug.stagefright.omx_default_rank.sw-audio=1
+debug.stagefright.omx_default_rank=0
+vendor.mediacodec.binder.size=4
+media.stagefright.thumbnail.prefer_hw_codecs=true
+ro.camera.enableLazyHal=true
+persist.media.treble_omx=false
+ro.opengles.version=131072
+ro.zygote.disable_gl_preload=true
+ro.bq.gpu_to_cpu_unsupported=1
+debug.hwui.render_dirty_regions=false
+#ro.telephony.ril_class=SamsungExynos4RIL
+mobiledata.interfaces=pdp0,gprs,ppp0,rmnet0,rmnet1
+ro.telephony.call_ring.multiple=false
+ro.telephony.call_ring.delay=3000
+ro.config.max_starting_bg=1
+ro.vendor.qti.am.reschedule_service=true
+ro.vendor.qti.sys.fw.use_trim_settings=true
+ro.vendor.qti.sys.fw.trim_empty_percent=50
+ro.vendor.qti.sys.fw.trim_cache_percent=100
+ro.vendor.qti.sys.fw.empty_app_percent=25
+dalvik.vm.foreground-heap-growth-multiplier=2.0
+config.disable_atlas=true
+ro.sf.lcd_density=240
+ro.treble.enabled=false
+ro.llndk.api_level=202604
+ro.actionable_compatible_property.enabled=true
+ro.postinstall.fstab.prefix=/system
+ro.secure=0
+security.perf_harden=1
+ro.allow.mock.location=0
+ro.debuggable=1
+net.bt.name=Android
+ro.force.debuggable=0
+####################################
+# from variable PRODUCT_SYSTEM_PROPERTIES
+####################################
+hwservicemanager.always_sets_disabled=true
+debug.atrace.tags.enableflags=0
+persist.traced.enable=1
+ro.surface_flinger.game_default_frame_rate_override=60
+persist.pcc.audit_mode.enabled=0
+persist.pcc.audit_mode.max_log_files=10
+persist.pcc.audit_mode.max_log_file_size_kb=10240
+persist.pcc.audit_mode.batching.enabled=1
+persist.pcc.audit_mode.batching.max_batch_size=100
+persist.pcc.audit_mode.batching.flush_time_ms=10000
+dalvik.vm.image-dex2oat-Xms=64m
+dalvik.vm.image-dex2oat-Xmx=512m
+dalvik.vm.dex2oat-Xms=64m
+dalvik.vm.dex2oat-Xmx=512m
+dalvik.vm.usejit=true
+dalvik.vm.dexopt.secondary=true
+dalvik.vm.dexopt.thermal-cutoff=2
+dalvik.vm.appimageformat=lz4
+ro.dalvik.vm.native.bridge=0
+pm.dexopt.post-boot=verify
+pm.dexopt.first-boot=verify
+pm.dexopt.boot-after-ota=verify
+pm.dexopt.boot-after-mainline-update=verify
+# Removed by post_process_props.py because overridden by pm.dexopt.install=verify
+#pm.dexopt.install?=speed-profile
+pm.dexopt.install-fast=skip
+# Removed by post_process_props.py because overridden by pm.dexopt.install-bulk=verify
+#pm.dexopt.install-bulk?=speed-profile
+pm.dexopt.install-bulk-secondary=verify
+pm.dexopt.install-bulk-downgraded=verify
+pm.dexopt.install-bulk-secondary-downgraded=verify
+# Removed by post_process_props.py because overridden by pm.dexopt.bg-dexopt=speed-profile
+#pm.dexopt.bg-dexopt?=speed-profile
+pm.dexopt.ab-ota=speed-profile
+pm.dexopt.inactive=verify
+pm.dexopt.cmdline=verify
+# Removed by post_process_props.py because overridden by pm.dexopt.shared=quicken
+#pm.dexopt.shared?=speed
+dalvik.vm.dex2oat-resolve-startup-strings=true
+dalvik.vm.dex2oat-max-image-block-size=524288
+dalvik.vm.minidebuginfo=true
+dalvik.vm.dex2oat-minidebuginfo=true
+dalvik.vm.madvise.vdexfile.size=104857600
+dalvik.vm.madvise.odexfile.size=104857600
+dalvik.vm.usap_pool_enabled=false
+dalvik.vm.usap_refill_threshold=1
+dalvik.vm.usap_pool_size_max=3
+dalvik.vm.usap_pool_size_min=1
+dalvik.vm.usap_pool_refill_delay_ms=3000
+dalvik.vm.useartservice=true
+dalvik.vm.enable_pr_dexopt=true
+ro.cp_system_other_odex=1
+ro.apex.updatable=true
+debug.hwui.app_memory_policy=extremelowram
+persist.sys.boot_startup_screen=true
+persist.debug.pm.allow_low_target_sdk=1
+pm.dexopt.bg-dexopt=speed-profile
+pm.dexopt.install=verify
+pm.dexopt.install-bulk=verify
+# lineage.updater.uri disabled
+apexd.config.compressed_apex=false
+####################################
+# from variable PRODUCT_SYSTEM_DEFAULT_PROPERTIES
+####################################
+####################################
+# Adding footer from :applied_backported_fixes
+# with path out/soong/.intermediates/build/make/backported_fixes/applied_backported_fixes/gen/applied_backported_fixes.prop
+####################################
+# The following backported fixes have been applied
+# https://issuetracker.google.com/issues/350037023 with alias 1
+# https://issuetracker.google.com/issues/385124056 with alias 4
+# https://issuetracker.google.com/issues/398591036 with alias 5
+# https://issuetracker.google.com/issues/452390376 with alias 6
+ro.build.backported_fixes.alias_bitset.long_list=114
+# end of file
+debug.sf.nobootanimation=0
+
+ro.surface_flinger.supports_background_blur=0
+debug.hwui.use_buffer_age=false
+debug.sf.enable_gl_backpressure=0
+persist.sys.disable_rescue=true
+external_storage.sdcardfs.enabled=false
+ro.bt.bdaddr_path=/efs/bluetooth/bt_addr
+debug.hwui.use_partial_updates=false
+is_expressive_design_enabled=true
+ro.mtk_enable_md1=1
+ro.mtk_lte_support=1
+ril.first.md=1
+ril.flightmode.poweroffMD=0
+ril.radiooff.poweroffMD=0
+telephony.lteOnGsmDevice=1
+persist.radio.apm_sim_not_pwdn=1
+ro.telephony.default_network=9
+persist.radio.multisim.config=dsds
