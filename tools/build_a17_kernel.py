@@ -471,15 +471,15 @@ def apply_oc_patches(kdir):
         "\tOP(CPU_DVFS_FREQ8,  95000),\n"
         "#endif\n"
         "};\n",
-        "/* CPU LEVEL 3, OC 2.006GHz segment (16 steps) */\n"
+        "/* CPU LEVEL 3, TRUE OC 2.006GHz segment (16 steps, direct ARMPLL_CON1 bypass) */\n"
         "static struct mt_cpu_freq_info opp_tbl_e1_3[] = {\n"
-        "\tOP(2006000, 125100),\n"
-        "\tOP(1970000, 124900),\n"
-        "\tOP(1839000, 124750),\n"
-        "\tOP(1759000, 124150),\n"
-        "\tOP(1679000, 123500),\n"
-        "\tOP(1588000, 122000),\n"
-        "\tOP(1529000, 121500),\n"
+        "\tOP(2006000, 127500),\n"
+        "\tOP(1970000, 126875),\n"
+        "\tOP(1839000, 126250),\n"
+        "\tOP(1759000, 125625),\n"
+        "\tOP(1679000, 125000),\n"
+        "\tOP(1588000, 123750),\n"
+        "\tOP(1529000, 122500),\n"
         "\tOP(1497000, 120000),\n"
         "\tOP(1443000, 118750),\n"
         "\tOP(1300000, 115000),\n"
@@ -491,6 +491,96 @@ def apply_oc_patches(kdir):
         "\tOP(299000,   95000),\n"
         "};\n",
         "oc_cpu_opp_tbl_e1_3",
+    )
+    replace_exact(
+        mt_cpufreq,
+        "static void _mt_cpufreq_dfs_by_set_armpll(struct mt_cpu_dvfs *p, unsigned int dds,\n"
+        "\t\t\t\t\t  unsigned int ckdiv_sel)\n"
+        "{\n"
+        "\tunsigned int ckdiv1_val = _GET_BITS_VAL_(4:0, cpufreq_read(TOP_CKDIV1));\n"
+        "\tunsigned int ckdiv1_mask = _BITMASK_(4:0);\n"
+        "\n"
+        "\t/* set ARMPLL and CLKDIV */\n"
+        "#ifdef __KERNEL__\n"
+        "\tfreqhopping_config(FH_ARM_PLLID, 1599000, 0);\t/* disable SSC */\n"
+        "#endif\n"
+        "\t_mt_cpufreq_set_cpu_clk_src(p, TOP_CKMUXSEL_MAINPLL);\n"
+        "\tcpufreq_write(ARMPLL_CON1, dds | _BIT_(31));\t/* CHG */\n"
+        "\tudelay(PLL_SETTLE_TIME);\n"
+        "\tcpufreq_write(TOP_CKDIV1, (ckdiv1_val & ~ckdiv1_mask) | ckdiv_sel);\n"
+        "\t_mt_cpufreq_set_cpu_clk_src(p, TOP_CKMUXSEL_ARMPLL);\n"
+        "#ifdef __KERNEL__\n"
+        "\tfreqhopping_config(FH_ARM_PLLID, 1599000, 1);\t/* enable SSC */\n"
+        "#endif\n"
+        "}\n",
+        "static void _mt_cpufreq_dfs_by_set_armpll_direct(struct mt_cpu_dvfs *p, unsigned int dds,\n"
+        "\t\t\t\t\t\t unsigned int ckdiv_sel)\n"
+        "{\n"
+        "\tunsigned int ckdiv1_val = _GET_BITS_VAL_(4:0, cpufreq_read(TOP_CKDIV1));\n"
+        "\tunsigned int ckdiv1_mask = _BITMASK_(4:0);\n"
+        "\n"
+        "#ifdef __KERNEL__\n"
+        "\tfreqhopping_config(FH_ARM_PLLID, 1599000, 0);\t/* disable SSC / detach FHCTL0 */\n"
+        "#endif\n"
+        "\t_mt_cpufreq_set_cpu_clk_src(p, TOP_CKMUXSEL_MAINPLL);\n"
+        "\tcpufreq_write(ARMPLL_CON1, dds | _BIT_(31));\t/* CHG directly, bypass FHCTL0 */\n"
+        "\tudelay(PLL_SETTLE_TIME * 2);\n"
+        "\tcpufreq_write(TOP_CKDIV1, (ckdiv1_val & ~ckdiv1_mask) | ckdiv_sel);\n"
+        "\t_mt_cpufreq_set_cpu_clk_src(p, TOP_CKMUXSEL_ARMPLL);\n"
+        "}\n"
+        "\n"
+        "static void _mt_cpufreq_dfs_by_set_armpll(struct mt_cpu_dvfs *p, unsigned int dds,\n"
+        "\t\t\t\t\t  unsigned int ckdiv_sel)\n"
+        "{\n"
+        "\tunsigned int ckdiv1_val = _GET_BITS_VAL_(4:0, cpufreq_read(TOP_CKDIV1));\n"
+        "\tunsigned int ckdiv1_mask = _BITMASK_(4:0);\n"
+        "\n"
+        "\t/* set ARMPLL and CLKDIV */\n"
+        "#ifdef __KERNEL__\n"
+        "\tfreqhopping_config(FH_ARM_PLLID, 1599000, 0);\t/* disable SSC */\n"
+        "#endif\n"
+        "\t_mt_cpufreq_set_cpu_clk_src(p, TOP_CKMUXSEL_MAINPLL);\n"
+        "\tcpufreq_write(ARMPLL_CON1, dds | _BIT_(31));\t/* CHG */\n"
+        "\tudelay(PLL_SETTLE_TIME);\n"
+        "\tcpufreq_write(TOP_CKDIV1, (ckdiv1_val & ~ckdiv1_mask) | ckdiv_sel);\n"
+        "\t_mt_cpufreq_set_cpu_clk_src(p, TOP_CKMUXSEL_ARMPLL);\n"
+        "#ifdef __KERNEL__\n"
+        "\tfreqhopping_config(FH_ARM_PLLID, 1599000, 1);\t/* enable SSC */\n"
+        "#endif\n"
+        "}\n",
+        "oc_dfs_armpll_direct_fn",
+    )
+    replace_exact(
+        mt_cpufreq,
+        "#else\t/* __KERNEL__ */\n"
+        "#if 1\n"
+        "\t\tmt_dfs_armpll(FH_ARM_PLLID, dds);\n"
+        "#else\n"
+        "\t\t_mt_cpufreq_dfs_by_set_armpll(p, dds, 8);\n"
+        "#endif\n"
+        "#endif\t/* ! __KERNEL__ */\n",
+        "#else\t/* __KERNEL__ */\n"
+        "\t\tif (target_khz > 1495000 || cur_khz > 1495000)\n"
+        "\t\t\t_mt_cpufreq_dfs_by_set_armpll_direct(p, dds, 8);\n"
+        "\t\telse\n"
+        "\t\t\tmt_dfs_armpll(FH_ARM_PLLID, dds);\n"
+        "#endif\t/* ! __KERNEL__ */\n",
+        "oc_dfs_armpll_direct_call",
+    )
+    replace_exact(
+        mt_cpufreq,
+        "\t\tpolicy->cur = _mt_cpufreq_get_cur_phy_freq(p);\t/* use cur phy freq is better */\n"
+        "\t\tpolicy->max = cpu_dvfs_get_max_freq(id_to_cpu_dvfs(id));\n",
+        "\t\tpolicy->cur = _mt_cpufreq_get_cur_phy_freq(p);\t/* use cur phy freq is better */\n"
+        "\t\tpolicy->max = 1497000;\t/* safe boot cap; userspace can raise to 2006000 */\n",
+        "oc_safe_boot_policy_max",
+    )
+    mt_ptp = os.path.join(kdir, "drivers/misc/mediatek/base/power/mt6735/mt_ptp.c")
+    replace_exact(
+        mt_ptp,
+        "#define VMAX_VAL\t\t\tPTP_VOLT_TO_PMIC_VAL(125000)\n",
+        "#define VMAX_VAL\t\t\tPTP_VOLT_TO_PMIC_VAL(130000)\n",
+        "oc_ptp_vmax_1300",
     )
     replace_exact(
         mt_cpufreq,
@@ -561,7 +651,28 @@ def apply_oc_patches(kdir):
         "\t\tg_last_gpu_dvs_result = vcorefs_request_dvfs_opp(KIR_GPU, OPPI_PERF);\n",
         "oc_gpu_vcorefs_case",
     )
-    print("Applied OC patches: CPU 2006 MHz (16 OPPs, 1300 mV max VPROC) + GPU 689 MHz (1200 mV)")
+    replace_exact(
+        mt_gpufreq,
+        "static void _mt_gpufreq_set_cur_freq(unsigned int freq_new)\n"
+        "{\n"
+        "\tunsigned int dds = _mt_gpufreq_dds_calc(freq_new);\n"
+        "\n"
+        "\tmt_dfs_mmpll(dds);\n",
+        "static void _mt_gpufreq_set_cur_freq(unsigned int freq_new)\n"
+        "{\n"
+        "\tunsigned int dds = _mt_gpufreq_dds_calc(freq_new);\n"
+        "\n"
+        "\tif (freq_new > 598000) {\n"
+        "\t\tfreqhopping_config(FH_MM_PLLID, 598000, 0);\n"
+        "\t\tmt_reg_sync_writel((__raw_readl(MMPLL_CON1) & 0x7FE00000) |\n"
+        "\t\t\t\t   (dds & 0x001FFFFF) | 0x80000000, MMPLL_CON1);\n"
+        "\t\tudelay(40);\n"
+        "\t} else {\n"
+        "\t\tmt_dfs_mmpll(dds);\n"
+        "\t}\n",
+        "oc_gpu_mmpll_direct",
+    )
+    print("Applied TRUE OC patches: direct ARMPLL_CON1 (up to 2006 MHz, safe 1497 MHz boot max, 1300 mV PTP cap) + direct MMPLL_CON1 (689 MHz)")
 
 
 def configure_defconfig(kdir, tc_prefix, enable_oc=False):
