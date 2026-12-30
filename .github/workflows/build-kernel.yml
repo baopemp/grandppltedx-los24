@@ -2,6 +2,12 @@ name: Build 3.18.140-baopemp-a17 Kernel (grandppltedx)
 
 on:
   workflow_dispatch:
+    inputs:
+      enable_oc:
+        description: "Enable experimental 2.006 GHz CPU + 689 MHz GPU overclock"
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   build-kernel:
@@ -40,7 +46,11 @@ jobs:
 
       - name: Merge v3.18.140 and configure 64-bit Binder A17 defconfig
         run: |
-          python3 "${{ github.workspace }}/tools/build_a17_kernel.py" \
+          OC_FLAG=""
+          if [ "${{ inputs.enable_oc }}" = "true" ]; then
+            OC_FLAG="--oc"
+          fi
+          python3 "${{ github.workspace }}/tools/build_a17_kernel.py" $OC_FLAG \
             "${{ github.workspace }}/kernel_src" \
             "${{ github.workspace }}/tc/bin/arm-linux-androideabi-"
 
@@ -61,18 +71,25 @@ jobs:
           cp "${{ github.workspace }}/kernel_src/arch/arm/boot/zImage" "$OUT/zImage"
           cp "${{ github.workspace }}/kernel_src/.config" "$OUT/config"
           strings "${{ github.workspace }}/kernel_src/vmlinux" | grep -m1 "Linux version" | tee "$OUT/build_info.txt"
-          python3 - "${{ github.workspace }}/kernel_src/vmlinux" <<'PYEOF'
-          import sys
+          python3 - "${{ github.workspace }}/kernel_src/vmlinux" "${{ inputs.enable_oc }}" <<'PYEOF'
+          import struct, sys
           v = open(sys.argv[1], "rb").read()
-          for m in [b"3.18.140-baopemp-a17", b"baopemp@grandppltedx", b"zram", b"mali-r18p0", b"s2mu005", b"mtkfb", b"wmtWifi"]:
+          is_oc = (sys.argv[2] == "true")
+          ver = b"3.18.140-baopemp-a17-oc" if is_oc else b"3.18.140-baopemp-a17"
+          for m in [ver, b"baopemp@grandppltedx", b"zram", b"mali-r18p0", b"s2mu005", b"mtkfb", b"wmtWifi"]:
               c = v.count(m)
               print(f"marker {m.decode()}: {c}")
               assert c > 0, f"Missing expected marker {m}"
+          if is_oc:
+              for khz in (2006000, 689000):
+                  c = v.count(struct.pack("<I", khz))
+                  print(f"oc u32 {khz}: {c}")
+                  assert c > 0, f"Missing OC OPP {khz}"
           PYEOF
 
       - name: Upload 3.18.140-baopemp-a17 kernel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-3.18.140-baopemp-a17
+          name: ${{ inputs.enable_oc && 'kernel-3.18.140-baopemp-a17-oc' || 'kernel-3.18.140-baopemp-a17' }}
           path: kernel_out/*
           if-no-files-found: error

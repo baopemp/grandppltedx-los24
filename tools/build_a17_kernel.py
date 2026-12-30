@@ -430,7 +430,141 @@ def apply_baopemp_patches(kdir):
         f.write("")
 
 
-def configure_defconfig(kdir, tc_prefix):
+def apply_oc_patches(kdir):
+    # 1. Raise NR_MAX_OPP_TBL (8 -> 16), MAX_VPROC_VOLT (1250 -> 1300 mV),
+    #    leakage_data[16], safe p->nr_opp_tbl power_tbl indexing, and DardGod-style
+    #    16-step CPU_LEVEL_3 (299..2006 MHz) OPP table in mt_cpufreq.c
+    mt_cpufreq = os.path.join(kdir, "drivers/misc/mediatek/base/power/mt6735/mt_cpufreq.c")
+    replace_exact(
+        mt_cpufreq,
+        "#define MAX_VPROC_VOLT\t\t\t (125000)\t/* 1250mv * 100 */\n",
+        "#define MAX_VPROC_VOLT\t\t\t (130000)\t/* 1300mv * 100 */\n",
+        "oc_max_vproc_volt",
+    )
+    replace_exact(
+        mt_cpufreq,
+        "#define NR_MAX_OPP_TBL  8\n",
+        "#define NR_MAX_OPP_TBL  16\n",
+        "oc_nr_max_opp_tbl",
+    )
+    replace_exact(
+        mt_cpufreq,
+        "/* CPU LEVEL 3, 1.45GHz segment */\n"
+        "static struct mt_cpu_freq_info opp_tbl_e1_3[] = {\n"
+        "#ifdef CONFIG_MTK_TC10_FEATURE\n"
+        "\tOP(CPU_DVFS_FREQ0_1, 125000),\n"
+        "\tOP(CPU_DVFS_FREQ1,  123125),\n"
+        "\tOP(CPU_DVFS_FREQ3,  120625),\n"
+        "\tOP(CPU_DVFS_FREQ4,  115000),\n"
+        "\tOP(CPU_DVFS_FREQ5,  110000),\n"
+        "\tOP(CPU_DVFS_FREQ5_1p1, 107500),\n"
+        "\tOP(CPU_DVFS_FREQ6,  105000),\n"
+        "\tOP(CPU_DVFS_FREQ8,  95000),\n"
+        "#else\n"
+        "\tOP(CPU_DVFS_FREQ0_1,125000),\n"
+        "\tOP(CPU_DVFS_FREQ1,  123125),\n"
+        "\tOP(CPU_DVFS_FREQ3,  120625),\n"
+        "\tOP(CPU_DVFS_FREQ4,  115000),\n"
+        "\tOP(CPU_DVFS_FREQ5,  110000),\n"
+        "\tOP(CPU_DVFS_FREQ6,  105000),\n"
+        "\tOP(CPU_DVFS_FREQ7,  100000),\n"
+        "\tOP(CPU_DVFS_FREQ8,  95000),\n"
+        "#endif\n"
+        "};\n",
+        "/* CPU LEVEL 3, OC 2.006GHz segment (16 steps) */\n"
+        "static struct mt_cpu_freq_info opp_tbl_e1_3[] = {\n"
+        "\tOP(2006000, 125100),\n"
+        "\tOP(1970000, 124900),\n"
+        "\tOP(1839000, 124750),\n"
+        "\tOP(1759000, 124150),\n"
+        "\tOP(1679000, 123500),\n"
+        "\tOP(1588000, 122000),\n"
+        "\tOP(1529000, 121500),\n"
+        "\tOP(1497000, 120000),\n"
+        "\tOP(1443000, 118750),\n"
+        "\tOP(1300000, 115000),\n"
+        "\tOP(1170000, 111500),\n"
+        "\tOP(1040000, 107000),\n"
+        "\tOP(819000,  104500),\n"
+        "\tOP(702000,  102500),\n"
+        "\tOP(598000,  102000),\n"
+        "\tOP(299000,   95000),\n"
+        "};\n",
+        "oc_cpu_opp_tbl_e1_3",
+    )
+    replace_exact(
+        mt_cpufreq,
+        "unsigned int leakage_data[NR_MAX_OPP_TBL] = {638, 594, 535, 424, 344, 279, 227, 183};\n",
+        "unsigned int leakage_data[NR_MAX_OPP_TBL] = {\n"
+        "\t760, 740, 710, 690, 675, 660, 650, 642,\n"
+        "\t638, 594, 535, 424, 344, 279, 227, 183,\n"
+        "};\n",
+        "oc_leakage_data_16",
+    )
+    replace_exact(
+        mt_cpufreq,
+        "\tp->power_tbl[NR_MAX_OPP_TBL * (possible_cpu - 1 - ncpu) + oppidx].cpufreq_ncpu = ncpu + 1;\n"
+        "\tp->power_tbl[NR_MAX_OPP_TBL * (possible_cpu - 1 - ncpu) + oppidx].cpufreq_khz =\n"
+        "\t\tp->opp_tbl[oppidx].cpufreq_khz;\n"
+        "\tp->power_tbl[NR_MAX_OPP_TBL * (possible_cpu - 1 - ncpu) + oppidx].cpufreq_power =\n"
+        "\t\tp_dynamic * (ncpu + 1) / possible_cpu;\n",
+        "\tp->power_tbl[p->nr_opp_tbl * (possible_cpu - 1 - ncpu) + oppidx].cpufreq_ncpu = ncpu + 1;\n"
+        "\tp->power_tbl[p->nr_opp_tbl * (possible_cpu - 1 - ncpu) + oppidx].cpufreq_khz =\n"
+        "\t\tp->opp_tbl[oppidx].cpufreq_khz;\n"
+        "\tp->power_tbl[p->nr_opp_tbl * (possible_cpu - 1 - ncpu) + oppidx].cpufreq_power =\n"
+        "\t\tp_dynamic * (ncpu + 1) / possible_cpu;\n",
+        "oc_power_tbl_safe_stride",
+    )
+
+    # 2. Add 689 MHz @ 1200 mV top GPU OPP in mt_gpufreq.c (and wire vcorefs case)
+    mt_gpufreq = os.path.join(kdir, "drivers/misc/mediatek/base/power/mt6735/mt_gpufreq.c")
+    replace_exact(
+        mt_gpufreq,
+        "#define GPU_DVFS_FREQ0\t (598000)\t/* KHz */\n"
+        "#define GPU_DVFS_FREQ0_1   (549250)\t/* KHz */\n",
+        "#define GPU_DVFS_FREQ0_OC  (689000)\t/* KHz */\n"
+        "#define GPU_DVFS_FREQ0\t (598000)\t/* KHz */\n"
+        "#define GPU_DVFS_FREQ0_1   (549250)\t/* KHz */\n",
+        "oc_gpu_freq_macro",
+    )
+    replace_exact(
+        mt_gpufreq,
+        "/* LV2: 600MHz with 3 OPP lv */\n"
+        "static struct mt_gpufreq_table_info mt_gpufreq_opp_tbl_e1_2[] = {\n"
+        "\tGPUOP(GPU_DVFS_FREQ0, GPU_DVFS_VOLT0),\n"
+        "\tGPUOP(GPU_DVFS_FREQ1, GPU_DVFS_VOLT0),\n"
+        "\tGPUOP(GPU_DVFS_FREQ2, GPU_DVFS_VOLT1),\n"
+        "};\n",
+        "/* LV2: 689MHz OC with 4 OPP lv */\n"
+        "static struct mt_gpufreq_table_info mt_gpufreq_opp_tbl_e1_2[] = {\n"
+        "\tGPUOP(GPU_DVFS_FREQ0_OC, 120000),\n"
+        "\tGPUOP(GPU_DVFS_FREQ0, 120000),\n"
+        "\tGPUOP(GPU_DVFS_FREQ1, 120000),\n"
+        "\tGPUOP(GPU_DVFS_FREQ2, 120000),\n"
+        "};\n",
+        "oc_gpu_opp_tbl_e1_2",
+    )
+    replace_exact(
+        mt_gpufreq,
+        "#else\n"
+        "\tcase GPU_DVFS_FREQ0:\n"
+        "#ifdef CONFIG_ARCH_MT6735\n"
+        "\tcase GPU_DVFS_FREQ0_1:\n"
+        "#endif\n"
+        "\t\tg_last_gpu_dvs_result = vcorefs_request_dvfs_opp(KIR_GPU, OPPI_PERF);\n",
+        "#else\n"
+        "\tcase GPU_DVFS_FREQ0_OC:\n"
+        "\tcase GPU_DVFS_FREQ0:\n"
+        "#ifdef CONFIG_ARCH_MT6735\n"
+        "\tcase GPU_DVFS_FREQ0_1:\n"
+        "#endif\n"
+        "\t\tg_last_gpu_dvs_result = vcorefs_request_dvfs_opp(KIR_GPU, OPPI_PERF);\n",
+        "oc_gpu_vcorefs_case",
+    )
+    print("Applied OC patches: CPU 2006 MHz (16 OPPs, 1300 mV max VPROC) + GPU 689 MHz (1200 mV)")
+
+
+def configure_defconfig(kdir, tc_prefix, enable_oc=False):
     env = os.environ.copy()
     env["ARCH"] = "arm"
     env["CROSS_COMPILE"] = tc_prefix
@@ -439,11 +573,12 @@ def configure_defconfig(kdir, tc_prefix):
 
     subprocess.run(["make", "mt6737t-grandpplte_defconfig"], cwd=kdir, env=env, check=True)
 
+    localver = "-baopemp-a17-oc" if enable_oc else "-baopemp-a17"
     cfg = [os.path.join(kdir, "scripts", "config"), "--file", os.path.join(kdir, ".config")]
     opts = [
         # Identity and live /proc/config.gz introspection
         "--set-str", "CROSS_COMPILE", "",
-        "--set-str", "LOCALVERSION", "-baopemp-a17",
+        "--set-str", "LOCALVERSION", localver,
         "--disable", "LOCALVERSION_AUTO",
         "--enable", "IKCONFIG",
         "--enable", "IKCONFIG_PROC",
@@ -517,7 +652,7 @@ def configure_defconfig(kdir, tc_prefix):
         final_cfg = f.read()
 
     required = [
-        'CONFIG_LOCALVERSION="-baopemp-a17"',
+        f'CONFIG_LOCALVERSION="{localver}"',
         "CONFIG_IKCONFIG_PROC=y",
         "# CONFIG_ANDROID_BINDER_IPC_32BIT is not set",
         'CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"',
@@ -543,13 +678,20 @@ def configure_defconfig(kdir, tc_prefix):
 
 
 def main():
-    if len(sys.argv) != 3:
-        raise SystemExit(f"Usage: {sys.argv[0]} <kernel_dir> <cross_compile_prefix>")
-    kdir = os.path.abspath(sys.argv[1])
-    tc_prefix = sys.argv[2]
+    args = sys.argv[1:]
+    enable_oc = False
+    if "--oc" in args:
+        enable_oc = True
+        args.remove("--oc")
+    if len(args) != 2:
+        raise SystemExit(f"Usage: {sys.argv[0]} [--oc] <kernel_dir> <cross_compile_prefix>")
+    kdir = os.path.abspath(args[0])
+    tc_prefix = args[1]
     merge_v3_18_140(kdir)
     apply_baopemp_patches(kdir)
-    configure_defconfig(kdir, tc_prefix)
+    if enable_oc:
+        apply_oc_patches(kdir)
+    configure_defconfig(kdir, tc_prefix, enable_oc=enable_oc)
 
 
 if __name__ == "__main__":
